@@ -257,7 +257,7 @@ Loading: all applicable slots load into memory at session start (trigger pattern
 - **Checks on content:** rule compliance and fact probes may inspect arguments or output **in memory** to reach a verdict; only the verdict is stored.
 - **Notes:** `selfim_note` takes named fields with length limits; prompts are capped (one per turn, a per-session cap, no repeat when the same note exists).
 - **Guards:** all limits from the `limits` slot; the runaway-thinking guard can only end the whole run (Pi has no "stop thinking only"), so it aborts and steers a retry with a shorter answer, and records it; every firing is an event, so each guard's effect and cost can be measured and noisy guards retired.
-- **Context:** thresholds from `budgets`; steers to save state, then compaction; purpose and manifest re-injected afterwards.
+- **Context:** thresholds from `budgets`; steers to save state, then compaction; purpose and manifest re-injected afterwards. If the selfim-task extension announces `context_owner: task` on the event bus, this module backs off for that session and only captures what happens ([selfim-task-extension](../../selfim-task-extension/docs/spec.md)).
 - **Subagents:** Pi has no built-in subagents; `agent_id` is filled only if a subagent package runs this extension in its child sessions (deferred).
 
 ## 8. Versioning

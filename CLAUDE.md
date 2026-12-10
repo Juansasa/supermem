@@ -1,12 +1,13 @@
 # supermem
 
-This repo holds three separate projects:
+This repo holds four separate projects:
 
 | Path | Project | Docs |
 |---|---|---|
 | `supermem-docs/` | supermem (the agent ticket/knowledge system) | rules below |
 | `self-improvements/` | selfim (continuous self-improvement skill) | `self-improvements/docs/`; the rules below don't apply |
 | `selfim-pi-extension/` | selfim's agent-side Pi extension (local-LLM setup) | `selfim-pi-extension/docs/`; the rules below don't apply |
+| `selfim-task-extension/` | Pi extension: task tracking and resume instead of compaction | `selfim-task-extension/docs/`; the rules below don't apply |
 
 ## supermem
 
