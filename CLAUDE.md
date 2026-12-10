@@ -6,6 +6,7 @@ This repo holds three separate projects:
 |---|---|---|
 | `supermem-docs/` | supermem (the agent ticket/knowledge system) | rules below |
 | `self-improvements/` | selfim (continuous self-improvement skill) | `self-improvements/docs/`; the rules below don't apply |
+| `selfim-pi-extension/` | selfim's agent-side Pi extension (local-LLM setup) | `selfim-pi-extension/docs/`; the rules below don't apply |
 
 ## supermem
 
