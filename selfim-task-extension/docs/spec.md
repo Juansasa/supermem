@@ -47,7 +47,7 @@ flowchart LR
   TOOLS --> J
   REC --> J
   CK --> J
-  CK -- "new session + resume block" --> PI
+  CK -- "new session, activated" --> PI
   G --> REC
   G --> CK
   J --> VIEW
@@ -72,7 +72,7 @@ A **task** has one or more **goals**; a goal has **steps** (subtasks). The LLM p
 | Field | Set by | Used for |
 |---|---|---|
 | `needs` | the agent, when planning | the step brief includes the `result` of each step it needs, and nothing else from those steps |
-| `result` | the agent, at the done gate: one line on what the step produced (e.g. "PDB at templates/pdb.yaml; minAvailable from values.pdb.minAvailable") | the collapsed line in context, briefs of later steps, resume, report |
+| `result` | the agent, at the done gate: one line on what the step produced (e.g. "PDB at templates/pdb.yaml; minAvailable from values.pdb.minAvailable") | the collapsed line in context, briefs of later steps, activation, report |
 
 ### 4.1 Step states
 
@@ -87,7 +87,7 @@ A **task** has one or more **goals**; a goal has **steps** (subtasks). The LLM p
 | any but done | dropped | `task_update drop_step` |
 | done | doing | `task_step doing` again: counted as **redone** |
 
-**Current step:** the `doing` step; otherwise the first `left` step of the focused goal, by order. It's used by the plan outline, steers, checkpoints and the resume block.
+**Current step:** the `doing` step; otherwise the first `left` step of the focused goal, by order. It's used by the plan outline, steers, checkpoints and activation.
 
 **`done_when`**: what will count as evidence for this step, set when it's planned: `commit`, `files`, or `check:<command family>` (e.g. `check:helm.lint`). Task-level acceptance is replaced by this per-step field **(my call)**.
 
@@ -133,7 +133,7 @@ Every transition is a **gate**: a known moment with known data. The agent decide
 
 | Gate | LLM decides | Extension checks / derives | Brief at the gate |
 |---|---|---|---|
-| **open** | whether the work needs a task (tool description says when) | id, `head`, activation; warns if an open task has a similar title | — |
+| **open** | whether the work needs a task (tool description says when) | id, `head`; warns if an open task has a similar title; then activates it (`from: new`) | — |
 | **plan** (`task_plan`) | purpose, goals, steps, order, `done_when`, `needs` | every step has a checkable `done_when`; `needs` point to existing steps without cycles; step count within `plan_steps_max` (else "group into goals"); rejects once if malformed | — |
 | **left → doing** | which step | one `doing`; the steps it `needs` are done (else rejected once); starts the step record; git status as baseline | `step_brief`: the step, its `done_when`, the `result` lines of the steps it needs, its own notes (last failure, block reason) |
 | **doing → done** | that it's done, the evidence, and the `result` line | verifies (§6.4); **unverified: rejected once** with the exact gap, then accepted with `verified: false`; a missing `result` is rejected once | next step and its `done_when` (one line) |
@@ -141,7 +141,7 @@ Every transition is a **gate**: a known moment with known data. The agent decide
 | **plan change** (`task_update`) | what changes, and why | sets `by`; a `done` step can't be dropped; weakening a `done_when` after a failed check is flagged and shown to the user | — |
 | **steer** | whether and how the plan changes | trigger, attribution, outcome | steer line |
 | **restart** | only updates the plan when asked | thresholds, timing, checkpoint, new session | `plan_current_ask` only with unassigned file changes |
-| **resume** | continues from the current step | builds the resume block; checks it against git: HEAD moved, or a done step's files changed outside the task, gets a one-line note | resume block |
+| **activate** (§4.5) | continues from the current step, or plans if there is no plan | renders whatever exists; checks it against git: HEAD moved, or a done step's files changed outside the task, gets a one-line note | `activation` |
 | **complete** | proposes closing | all goals done **and** no unverified steps, else lists what's open; user confirms (interactive) | — |
 
 **Rules for every gate:**
@@ -150,7 +150,23 @@ Every transition is a **gate**: a known moment with known data. The agent decide
 - **Brief at the gate, not all the time.** Guidance for a step appears when the step starts, not in the standing context.
 - **Every rejection and override is recorded** (a `gate` line and bus event), so templates and thresholds can be tuned per gate.
 
-**Active:** a task is active in a session only after a `resume` event with that session's id. At a normal startup with exactly one open task in the worktree, it's activated (`from: startup`); with several, the user gets the list; headless runs use the id passed in. If the task's last `resume` belongs to another session whose Pi process is still alive, the extension warns and doesn't take the task over.
+### 4.5 Activation: one state, entered one way
+
+The user: "the difference in my mind is just what data/states exists in advance but they seems like same state".
+
+Starting a new task, opening a session on an open task, and continuing after a restart are the same thing: a task becomes **active** in a session. There is one path, at `session_start` (or at the open gate for a new task), and it renders whatever data already exists; missing parts are left out.
+
+| Data | New task | Startup, open task | After a restart |
+|---|---|---|---|
+| title, purpose, task decisions (task frame) | title only; purpose comes with the plan | ✔ | ✔ |
+| plan and step files (plan outline) | none: the agent is asked to plan | ✔ | ✔ |
+| current step and its brief | — | derived | the checkpoint's `next` |
+| last checkpoint (dirty files, HEAD) | — | if one exists | ✔ |
+| git check (`git_note`) | — | ✔ | ✔ |
+
+**Which task:** the id carried over by a restart or `/selfim-task resume <id>`; the id from `SELFIM_TASK` or the flag (headless); at a normal startup the only open task in the worktree, or the list when there are several. A task whose last `activate` belongs to another session whose Pi process is still alive isn't taken over; the extension warns instead.
+
+Each activation writes one `activate` event with `from` ∈ {new, startup, checkpoint, command, env}. A task is active in a session only after that event.
 
 ## 5. Storage
 
@@ -193,7 +209,7 @@ Git holds the work itself; nothing git knows is stored twice. The user: "with su
 
 ```json
 {"t":"task","id":"T-142","title":"Add PDB to api chart","purpose":"keep api available during node drains","head":"9e01b7","ts":1765360800000,"sid":"s_7f3a91","v":1}
-{"t":"resume","from":"startup","ts":1765360800100,"sid":"s_7f3a91","v":1}
+{"t":"activate","from":"startup","ts":1765360800100,"sid":"s_7f3a91","v":1}
 {"t":"plan","goals":[{"id":"G1","title":"PDB renders and lints","steps":[{"id":"S1","title":"add templates/pdb.yaml","done_when":"commit"},{"id":"S3","title":"helm lint + template clean","done_when":"check:helm.lint","needs":["S1","S2"]}]}],"by":"agent","ts":1765360801000,"sid":"s_7f3a91","v":1}
 {"t":"step","step":"S1","status":"doing","ts":1765360802000,"sid":"s_7f3a91","v":1}
 {"t":"step","step":"S1","status":"done","evidence":{"commit":"3f2a1c"},"verified":true,"result":"PDB at templates/pdb.yaml; minAvailable from values.pdb.minAvailable","ts":1765361400000,"sid":"s_7f3a91","v":1}
@@ -202,7 +218,7 @@ Git holds the work itself; nothing git knows is stored twice. The user: "with su
 {"t":"update","op":"park","step":"S5","by":"user","reason":"HPA later, PDB first","ts":1765361501000,"sid":"s_7f3a91","v":1}
 {"t":"note","kind":"decision","scope":"task","q":"where do chart defaults live","choice":"values.yaml","ts":1765361600000,"sid":"s_7f3a91","v":1}
 {"t":"checkpoint","reason":"early_restart","ctx_pct":0.71,"head":"3f2a1c","dirty":["values.yaml"],"next":"S3","unassigned":{"files":0},"ts":1765362000000,"sid":"s_7f3a91","v":1}
-{"t":"resume","from":"checkpoint","ts":1765362005000,"sid":"s_8b20e4","v":1}
+{"t":"activate","from":"checkpoint","ts":1765362005000,"sid":"s_8b20e4","v":1}
 {"t":"done","by":"user","ts":1765363000000,"sid":"s_8b20e4","v":1}
 ```
 
@@ -219,7 +235,7 @@ Every line carries `ts`, `sid` and `v`:
 | `steer` | `outcome` ∈ {plan_changed, question_noted, none} |
 | `note` | `kind` ∈ {decision, blocker, question, failure}, `scope` ∈ {task, step} (decisions; chosen by the agent), `step?`, short fields |
 | `checkpoint` | `reason` ∈ {step_boundary, early_restart, threshold_cancelled, user_resume}, `ctx_pct`, `head`, `dirty[]`, `next`, `unassigned` |
-| `resume` | `from` ∈ {checkpoint, command, startup, env} |
+| `activate` | `from` ∈ {new, startup, checkpoint, command, env} |
 | `done` / `drop` | `by`, `reason?` |
 
 Field values are short (titles ≤ 120 chars, notes ≤ 300, file lists ≤ 50 names) **(my call)**.
@@ -227,8 +243,8 @@ Field values are short (titles ≤ 120 chars, notes ≤ 300, file lists ≤ 50 n
 ### 5.3 Git
 
 - **Committed work:** commits made for a step carry trailers `Task: T-142` and `Step: S1`. The agent is told to include them, and a `tool_call` hook on `git commit` appends them when missing (Pi lets the hook rewrite the bash command before it runs). Commits it can't parse safely (`--amend`, editor commits, unusual quoting) are left alone. No `.git/hooks` are installed, so nothing clashes with husky or a custom hooks path **(my call)**.
-- **Uncommitted work:** read live with `git status --porcelain` and `git diff --stat` at checkpoint and resume time; only file names are stored.
-- **Nothing else** from git is copied; the resume block and reports read `git log <task head>..HEAD` when needed.
+- **Uncommitted work:** read live with `git status --porcelain` and `git diff --stat` at checkpoint and activation; only file names are stored.
+- **Nothing else** from git is copied; activation and reports read `git log <task head>..HEAD` when needed.
 
 ## 6. What the agent sees and does
 
@@ -322,7 +338,7 @@ The user: "align responses to be compatible with records collection so response 
 | Instead of prose about… | The agent writes | Reused by |
 |---|---|---|
 | progress ("now I'll…", "I've finished…") | `task_step doing` / `done` | plan outline, UI, report |
-| what a step produced | `result` (one line, at done) | collapsed line, briefs of steps that need it, resume, report |
+| what a step produced | `result` (one line, at done) | collapsed line, briefs of steps that need it, activation, report |
 | why something was chosen | `task_note decision` with `choice` and short `reason`, scoped task or step | task frame or step file |
 | what went wrong | `task_note failure` (short) or `blocked` with `reason` and `kind` | step brief on retry, report |
 | a question for the user | `task_note question` (and, interactively, the question itself, one line) | UI, headless report |
@@ -361,8 +377,8 @@ Follows [standard S-1](../../pi-extension-standards.md#s-1--agent-facing-text-an
 | `tool_reply` | each `task_*` tool result | `what`, `current_step`, `verified`, `next_step` | tool result |
 | `steer` | user prompt while a task is active (not the starting prompt) | `task_id`, `current_step` | `prompt_suffix` |
 | `steer_headless` | same, in headless runs | `task_id`, `current_step` | `prompt_suffix` |
-| `resume` | first run of a session started by a restart or `/selfim-task resume`, followed by the task frame, plan outline and step brief | `task_id`, `git_log`, `uncommitted`, `git_note` (HEAD moved, files changed outside the task) | `message` |
-| `step_brief` | left → doing gate, and after a resume | `step`, `title`, `done_when`, `needs_results`, `notes`, `last_failure`, `block_reason` | tool result |
+| `activation` | first run after a task becomes active (§4.5), followed by the task frame, plan outline and step brief; parts with no data are left out | `task_id`, `from`, `git_log`, `uncommitted`, `git_note` (HEAD moved, files changed outside the task), `plan_needed` | `message` |
+| `step_brief` | left → doing gate, and at activation | `step`, `title`, `done_when`, `needs_results`, `notes`, `last_failure`, `block_reason` | tool result |
 | `step_collapsed` | one line per done step in the sent context | `step`, `result`, `commits`, `verified` | replaces the step's messages |
 | `gate_reject` | a gate rejects once | `gate`, `step`, `why` | tool result |
 | `plan_current_ask` | before a restart, when unassigned file changes exist | `task_id`, `current_step`, `unassigned_files` | `message` |
@@ -379,8 +395,7 @@ Follows [standard S-1](../../pi-extension-standards.md#s-1--agent-facing-text-an
 | `task_frame_max_lines` | 10 |
 | `plan_steps_max` | 12 per goal |
 | `abandoned_days` | 7 |
-| `resume_git_log_max` | 20 commits |
-| `resume_decisions_max` | 5 |
+| `activation_git_log_max` | 20 commits |
 
 Every injection's record carries `{template, version, hash, channel, chars}`.
 
@@ -403,8 +418,8 @@ sequenceDiagram
   TX->>TX: write record lines + checkpoint event
   TX->>Pi: sendUserMessage("/selfim-task resume <id>")
   Pi->>TX: command handler
-  TX->>New: newSession(parentSession, setup: resume block)
-  New->>TX: session_start
+  TX->>New: newSession(parentSession, task id)
+  New->>TX: session_start → activate (from: checkpoint)
   Note over New: selfim (if installed) adds its rules and index as usual
   New->>New: agent continues with the current step
 ```
@@ -413,7 +428,7 @@ sequenceDiagram
 
 1. At `turn_end`, when context use passes `early_restart_pct`, the turn's work is already persisted. If there are unassigned file changes, the extension asks the agent once to update the plan (`task_update` / `task_step`), then ends the run.
 2. On `agent_settled` (the safe point: messages sent there are deferred until all handlers finish), it writes the open step records and the checkpoint, then sends itself `/selfim-task resume <id>` via `pi.sendUserMessage(..., { expandPromptTemplates: true })`.
-3. The command handler calls `ctx.newSession` with `parentSession`, appends the resume block in `setup`, and starts the agent with `withSession`. Only plain data (the task id) crosses over; old `pi`/`ctx` objects are dead after the switch.
+3. The command handler calls `ctx.newSession` with `parentSession` and starts the agent with `withSession`. Only plain data (the task id) crosses over; old `pi`/`ctx` objects are dead after the switch. The new session's `session_start` activates the task (§4.5).
 4. In the interactive terminal this happens **without asking the user**, as decided ("auto start a new session with everything wired"). The user sees a notification.
 
 | Trigger | Behaviour | Checkpoint `reason` |
@@ -422,9 +437,9 @@ sequenceDiagram
 | **early restart** (backstop) | as above. While a task is active, the extension raises Pi's `compaction.reserveTokens` for the session so Pi's own threshold sits above the early-restart threshold and rarely fires **(my call; verify the setting can be adjusted at runtime, else document it as a required setting)** | `early_restart` |
 | **Pi auto-compaction, threshold** | cancelled; the run is ended at the next turn boundary and the restart happens on `agent_settled` | `threshold_cancelled` |
 | **Pi auto-compaction, overflow** | **not cancelled**: cancelling an overflow compaction drops the failed turn's work with no retry. Pi compacts as a safety net; the next `turn_end` then restarts | `early_restart` |
-| **`/selfim-task resume`** by the user | new session with the resume block | `user_resume` |
+| **`/selfim-task resume`** by the user | new session; activated `from: command` | `user_resume` |
 | **manual `/compact`** | untouched; Pi compacts as usual. The user: "I think we can leave /compact as is" | none |
-| **quit without restart** | no checkpoint needed: open step records are written at session end, and the next resume rebuilds from the task folder and live git | none |
+| **quit without restart** | no checkpoint needed: open step records are written at session end, and the next activation renders from the task folder and live git | none |
 
 **Headless contract (my call):**
 
@@ -442,26 +457,26 @@ The user: "extension need to support /selfim-task to allow user to select task t
 | Command | Does |
 |---|---|
 | `/selfim-task` | list this worktree's tasks: current goal and step, done/left counts, last activity, uncommitted files; pick one to resume, or start new, or drop |
-| `/selfim-task resume <id>` | resume a task in a new session with the resume block |
+| `/selfim-task resume <id>` | open a task in a new session (activation `from: command`) |
 | `/selfim-task new [title]` | start a task (the agent plans it on the first prompt) |
 | `/selfim-task report [id]` | the per-step report (§7), shown to the user only |
 | `/selfim-task done` / `drop <id>` | close a task |
 | `/selfim-task preview <template>` | render a template against the current task, with channel, size and source layer, without injecting it |
 
-If the automatic resume can't tell which task to continue (several open, or none linked to the session), the user gets the list instead of a guess.
+If activation can't tell which task to continue (several open, or none linked to the session), the user gets the list instead of a guess.
 
 ## 11. Lifecycle summary
 
 | Stage | Stored or derived | What happens |
 |---|---|---|
 | open | stored (`task` event) | created from a ticket id, `/selfim-task new`, or the agent's first `task_plan` (the tool description says when to). No question is asked in every session **(my call)** |
-| active | derived (`resume` with a live session) | context layers, steers, step recording, UI and restarts run |
+| active | derived (`activate` with a live session) | context layers, steers, step recording, UI and restarts run |
 | abandoned | derived (last event older than `abandoned_days`) | flagged to the user at the next session start in that worktree, to resume or drop |
 | done / dropped | stored | report and bus statistics computed, optional summary offered for the last commit message or PR description, then the task folder (log, views, report, marker) is deleted |
 
 ## 12. Events on the bus (for selfim or anything else)
 
-Discrete facts only: `task_started`, `plan_changed {op, by}`, `step_status {from, to, verified, evidence_kind}`, `steer {outcome}`, `gate {gate, result}`, `collapsed {step, msgs, chars_saved}`, `checkpoint {reason, ctx_pct}`, `restarted`, `resumed {from, steps_redone}`, `task_done {goals, steps, steps_verified, replans, user_steers, sessions, unassigned_files, per_step: [{turns, tools, fail, tok_in, tok_out, text_chars, redone}]}`, `task_dropped`. selfim can measure resume quality (steps redone after a resume, time to first progress) and step cost from these.
+Discrete facts only: `task_started`, `plan_changed {op, by}`, `step_status {from, to, verified, evidence_kind}`, `steer {outcome}`, `gate {gate, result}`, `collapsed {step, msgs, chars_saved}`, `checkpoint {reason, ctx_pct}`, `restarted`, `activated {from, steps_redone}`, `task_done {goals, steps, steps_verified, replans, user_steers, sessions, unassigned_files, per_step: [{turns, tools, fail, tok_in, tok_out, text_chars, redone}]}`, `task_dropped`. selfim can measure activation quality (steps redone after a restart, time to first progress) and step cost from these.
 
 ## 13. Robustness
 
