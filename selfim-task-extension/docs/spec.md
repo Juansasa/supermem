@@ -55,6 +55,22 @@ flowchart LR
   TX --> BUS --> SELFIM
 ```
 
+
+### 3.1 Hook points
+
+Six Pi events and one internal rule. Each does one job on data the store already has; merged where two points used the same data at the same moment.
+
+| Name | Pi event | Job |
+|---|---|---|
+| **Activate task** | `session_start` | pick the task (§4.5), mark it active, check it against git; no rendering |
+| **Build model context** | `context` (before each LLM call) | everything the model sees (§6.5): task frame, plan outline, step context, collapsed done steps, the activation note on the first call, the steer line on a new user message (§6.3). Rendered from the store, cached by `seq`; lives only in the request, never in the stored session |
+| **Check tool call** | `tool_call` | `task_*` calls go through the gates (§4.4); `git commit` gets its trailers; a done gate over `step_restart_pct` signals a restart |
+| **Record turn** | `turn_end` | the turn's assistant message and tool results → the doing step's record (§4.2); over `early_restart_pct` signals a restart |
+| **Intercept compaction** | `session_before_compact` | threshold compaction is cancelled and signals a restart; overflow and manual are allowed |
+| **Finish run** | `agent_settled` | steer outcome, step records flushed, a pending restart carried out (§9) |
+| **Save on exit** | `session_shutdown` | safety flush for a session that ends mid-run |
+| **Publish change** (internal) | every appended event | updates `task.json` and the step files, the UI (§7) and the bus (§12). No hook point does UI or bus work itself; the run summary is the events since the run started |
+
 ## 4. Model
 
 A **task** has one or more **goals**; a goal has **steps** (subtasks). The LLM plans them and changes them as work goes. The user: "a task can have multiple steps and goals which llm can decide and plan so we can tick off".
@@ -97,12 +113,12 @@ While a step is `doing`, the extension attributes activity to it by itself, with
 
 | Recorded per step | Source |
 |---|---|
-| sessions, turns | session and turn events while `doing` |
-| tool calls, failures (by error class) | `tool_execution_end` |
+| sessions, turns | Activate task and Record turn while `doing` |
+| tool calls, failures (by error class) | Record turn: the turn's tool results |
 | files touched (names only) | write/edit tool calls; files in bash commands it can parse |
 | commits | `Step:` trailers (§5.3) |
-| checks run: command family + exit code | `tool_execution_end` for bash commands |
-| tokens in/out; assistant text chars | `message_end` usage and message length |
+| checks run: command family + exit code | Record turn: bash tool results |
+| tokens in/out; assistant text chars | Record turn: the turn's assistant message (usage, length) |
 | redone count, blocked time | step events |
 
 Activity while no step is `doing` goes to an **unassigned** counter. Unassigned file changes mean the plan isn't current (§9).
@@ -280,14 +296,14 @@ The user: "this should be exposed to llm so it can decide how to update each if 
 
 The user: "an injected command when sterring message arrive + 'update plans if needed, if not prompt user for decision' would be enough".
 
-Every user prompt while a task is active counts as a possible steer; there is no detector to tune. The prompt that starts the task, and prompts with no active task, are left alone. The extension adds one line with the prompt:
+Every user prompt while a task is active counts as a possible steer; there is no detector to tune. **Build model context** sees each new user message since its previous call and adds one line to it (messages the extension sends itself, such as the restart command, are excluded). The prompt that starts the task, and prompts with no active task, are left alone:
 
 > User input during task `<id>`: update the plan with `task_update` if this changes it; if unsure, ask the user before continuing.
 
 - **The agent decides.** Nothing is blocked and no reply is forced.
 - **Attribution by the extension:** a plan change made while a steer is pending in the run is recorded `by: user`, otherwise `by: agent`. The agent only gives the reason.
 - **Headless:** no user to ask, so the agent records the question with `task_note` and follows its best reading **(my call)**.
-- **Recorded:** a `steer` line with its outcome (`plan_changed`, `question_noted`, `none`) at the end of the run. If agents turn out to ignore the line, the fallback is to enforce it (block the first non-`task_*` tool call once) **(my call)**.
+- **Recorded:** a `steer` line with its outcome (`plan_changed`, `question_noted`, `none`) by **Finish run**. If agents turn out to ignore the line, the fallback is to enforce it (block the first non-`task_*` tool call once) **(my call)**.
 
 Nothing is deleted, so parked and dropped steps stay visible.
 
@@ -409,11 +425,10 @@ sequenceDiagram
   participant Git as git
   participant New as new Pi session
 
-  Pi->>TX: turn_end (context over early-restart threshold)
-  TX->>TX: unassigned file changes? ask the agent once to update the plan
+  Note over Pi,TX: restart signal from Check tool call (done gate > 50%),<br/>Record turn (> 70%) or Intercept compaction (threshold)
+  TX->>TX: restart pending; unassigned file changes? ask the agent once to update the plan
   TX->>Pi: end the run at this boundary
-  Note over Pi,TX: if Pi tries to auto-compact first (threshold): cancel.<br/>Overflow: allowed as a safety net.
-  Pi->>TX: agent_settled
+  Pi->>TX: agent_settled (Finish run)
   TX->>Git: read HEAD, status, diff --stat
   TX->>TX: write record lines + checkpoint event
   TX->>Pi: sendUserMessage("/selfim-task resume <id>")
@@ -424,19 +439,21 @@ sequenceDiagram
   New->>New: agent continues with the current step
 ```
 
-**Mechanism (from Pi's docs):** cancelling a compaction doesn't stop a running agent, and a new session can only be started from a command (`ctx.newSession`), not from an event handler (it can deadlock). So the restart always happens **between runs, at a turn boundary, never mid-turn (my call)**:
+**Mechanism (from Pi's docs):** cancelling a compaction doesn't stop a running agent, and a new session can only be started from a command (`ctx.newSession`), not from an event handler (it can deadlock). So the restart always happens **between runs, at a turn boundary, never mid-turn (my call)**.
 
-1. At `turn_end`, when context use passes `early_restart_pct`, the turn's work is already persisted. If there are unassigned file changes, the extension asks the agent once to update the plan (`task_update` / `task_step`), then ends the run.
-2. On `agent_settled` (the safe point: messages sent there are deferred until all handlers finish), it writes the open step records and the checkpoint, then sends itself `/selfim-task resume <id>` via `pi.sendUserMessage(..., { expandPromptTemplates: true })`.
-3. The command handler calls `ctx.newSession` with `parentSession` and starts the agent with `withSession`. Only plain data (the task id) crosses over; old `pi`/`ctx` objects are dead after the switch. The new session's `session_start` activates the task (§4.5).
+**One rule, three signals:** Check tool call (done gate over `step_restart_pct`), Record turn (over `early_restart_pct`) and Intercept compaction (Pi's threshold) all set the same state, **restart pending**; the signal only decides the checkpoint `reason`. Then:
+
+1. With a restart pending, if there are unassigned file changes, the extension asks the agent once to update the plan (`task_update` / `task_step`), then ends the run at the next turn boundary.
+2. **Finish run** (`agent_settled`, the safe point: messages sent there are deferred until all handlers finish), it writes the open step records and the checkpoint, then sends itself `/selfim-task resume <id>` via `pi.sendUserMessage(..., { expandPromptTemplates: true })`.
+3. The command handler calls `ctx.newSession` with `parentSession` and starts the agent with `withSession`. Only plain data (the task id) crosses over; old `pi`/`ctx` objects are dead after the switch. **Activate task** runs in the new session (§4.5).
 4. In the interactive terminal this happens **without asking the user**, as decided ("auto start a new session with everything wired"). The user sees a notification.
 
 | Trigger | Behaviour | Checkpoint `reason` |
 |---|---|---|
 | **step boundary** (preferred) | at a doing → done gate with context over `step_restart_pct`: the run ends after the step is recorded; the new session starts clean on the next step | `step_boundary` |
 | **early restart** (backstop) | as above. While a task is active, the extension raises Pi's `compaction.reserveTokens` for the session so Pi's own threshold sits above the early-restart threshold and rarely fires **(my call; verify the setting can be adjusted at runtime, else document it as a required setting)** | `early_restart` |
-| **Pi auto-compaction, threshold** | cancelled; the run is ended at the next turn boundary and the restart happens on `agent_settled` | `threshold_cancelled` |
-| **Pi auto-compaction, overflow** | **not cancelled**: cancelling an overflow compaction drops the failed turn's work with no retry. Pi compacts as a safety net; the next `turn_end` then restarts | `early_restart` |
+| **Pi auto-compaction, threshold** | cancelled; restart pending, carried out by Finish run | `threshold_cancelled` |
+| **Pi auto-compaction, overflow** | **not cancelled**: cancelling an overflow compaction drops the failed turn's work with no retry. Pi compacts as a safety net; the next Record turn signals the restart | `early_restart` |
 | **`/selfim-task resume`** by the user | new session; activated `from: command` | `user_resume` |
 | **manual `/compact`** | untouched; Pi compacts as usual. The user: "I think we can leave /compact as is" | none |
 | **quit without restart** | no checkpoint needed: open step records are written at session end, and the next activation renders from the task folder and live git | none |
@@ -494,9 +511,11 @@ Syncing tasks to a ticketing system, team-visible tasks, the selfim extension's 
 
 - Whether `compaction.reserveTokens` can be raised per session at runtime, or must be documented as a required setting.
 - Whether the new session keeps the same model and settings automatically (not documented for `ctx.newSession`); test it.
-- Ending a run cleanly at `turn_end` once the plan is current (abort vs. letting the run finish naturally).
+- Ending a run cleanly at a turn boundary once the plan is current (abort vs. letting the run finish naturally).
+- That the `context` event can add messages and append to the latest user message, not only filter; that messages the extension sends itself (the restart command) are distinguishable from user messages there.
+- That `turn_end`'s tool results include the bash exit code (otherwise the error flag stands in for it).
 - Parsing `git commit` command lines for trailer injection (`-m`, `-F`, heredocs), and file names from bash commands for step records.
-- Which Pi hooks support each template channel (`before_agent_start` for `system` and `message`, `input` for `prompt_suffix`), and whether `.pi/` is safe for project-level extension files.
+- Whether `system`-channel templates need `before_agent_start` (the `context` event doesn't own the system prompt; `context_with_system` does), and whether `.pi/` is safe for project-level extension files.
 - That `appendEntry` entries and UI calls stay out of the LLM context in the pinned Pi version, and which UI calls are no-ops in RPC mode.
 - The `context` event for collapsing: that a changed message list keeps the prompt cache from the first changed message on, how it interacts with Pi's own compaction, and how to map messages to a step span reliably (by tool-call ids between gate events).
 
@@ -527,3 +546,4 @@ Syncing tasks to a ticketing system, team-visible tasks, the selfim extension's 
 23. Three context layers (task frame, plan outline, step context); decisions scoped task or step by the agent; task frame capped at 10 lines.
 24. Collapsed steps keep only their `result` line; user prompts survive as task-scoped decisions, not verbatim.
 25. The response is the record: progress, results, decisions, failures and questions go through `task_*` fields; the user's run summary is rendered from records; output never truncated; unrecorded prose measured per rule version.
+26. Six hook points and one Publish change rule; injections assembled per request in Build model context and never stored in the session; one restart rule with three signals.

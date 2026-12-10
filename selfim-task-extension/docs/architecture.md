@@ -4,84 +4,72 @@ Diagrams for the [spec](spec.md): how the extension is built inside, which part 
 
 ## 1. Architecture
 
+Organised by the spec's hook points (spec §3.1): six Pi events and one internal rule, each with one job.
+
 ```mermaid
 flowchart TB
   subgraph PI["Pi runtime"]
-    EV["Pi events<br/>session_start · input · before_agent_start · context<br/>tool_call · tool_execution_end · message_end · turn_end<br/>session_before_compact · agent_settled · session_shutdown"]
-    API["ExtensionAPI<br/>registerTool · registerCommand · sendMessage<br/>sendUserMessage · getContextUsage · newSession (commands only)<br/>ui: setWidget · setStatus · notify · appendEntry"]
+    EV["Pi events<br/>session_start · context · tool_call · turn_end<br/>session_before_compact · agent_settled · session_shutdown"]
+    API["ExtensionAPI<br/>registerTool · registerCommand · sendUserMessage<br/>getContextUsage · newSession (commands only)<br/>ui: setWidget · setStatus · notify · appendEntry"]
   end
 
   subgraph TX["selfim-task-extension"]
     direction TB
-    CORE["core<br/>event router · fail-open wrapper · mode<br/>(interactive · RPC · print/JSON) · templates"]
+    CORE["core<br/>event router · fail-open wrapper · mode · templates"]
 
-    subgraph AGENT["to the agent (small)"]
-      TOOLS["tools<br/>task_plan · task_update<br/>task_step · task_note · task_view"]
-      VIEW["task frame · plan outline<br/>re-sent only when changed"]
-      STEER["steer line<br/>on each user prompt mid-task"]
-      SHAPE["context shaper<br/>done steps → one line each<br/>(sent context only)"]
+    subgraph HOOKS["hook points"]
+      ACT["Activate task<br/>session_start"]
+      BMC["Build model context<br/>context"]
+      CTC["Check tool call<br/>tool_call"]
+      RT["Record turn<br/>turn_end"]
+      IC["Intercept compaction<br/>session_before_compact"]
+      FR["Finish run<br/>agent_settled"]
+      SOE["Save on exit<br/>session_shutdown"]
     end
 
-    subgraph USER["to the user (not in context)"]
-      UIR["UI reporter<br/>widget · footer · notify<br/>run summary · session entries"]
-      REP["report builder<br/>/selfim-task report · report file (headless)"]
+    subgraph SHARED["shared parts"]
+      STORE["task store<br/>append log · derive states"]
+      PUB["Publish change<br/>views · UI · bus"]
+      GATE["gates + evidence verifier"]
+      REC["step recorder"]
+      RR["restart rule<br/>three signals → restart pending"]
+      REN["renderer<br/>templates, cached by seq"]
+      GIT["git reader"]
     end
 
-    subgraph STEPS["steps"]
-      REC["step recorder<br/>activity → doing step or unassigned"]
-      EVD["evidence verifier<br/>against the step record + git"]
-      GATE["gate checker<br/>reject once, then flag<br/>step brief at doing"]
-    end
-
-    subgraph CONT["continuity"]
-      RST["restart controller<br/>threshold · unassigned check<br/>checkpoint · restart"]
-      RB["activation builder<br/>renders whatever exists"]
-      CMD["/selfim-task<br/>list · resume · new · report<br/>done · drop · preview"]
-    end
-
-    subgraph SVC["services"]
-      STORE["task store<br/>append + replay JSONL<br/>derive states"]
-      GIT["git reader<br/>HEAD · status · diff · log"]
-      TRL["trailer injector"]
-      BUS["bus publisher"]
-    end
+    TOOLS["task_* tools"]
+    CMD["/selfim-task<br/>list · resume · new · report<br/>done · drop · preview"]
   end
 
-  EV --> CORE
-  CORE --> AGENT
-  CORE --> USER
-  CORE --> STEPS
-  CORE --> CONT
-  AGENT --> SVC
-  USER --> SVC
-  STEPS --> SVC
-  CONT --> SVC
+  EV --> CORE --> HOOKS
+  HOOKS --> SHARED
+  TOOLS --> CTC
+  STORE --> PUB
+  CMD --> STORE
   TOOLS -- "registerTool" --> API
-  VIEW -- "in context" --> API
-  UIR -- "ui.* · appendEntry" --> API
+  BMC -- "request messages" --> API
+  PUB -- "ui.* · appendEntry · pi.events" --> API
   CMD -- "registerCommand · newSession" --> API
-  RST -- "sendUserMessage(/selfim-task resume)" --> API
+  FR -- "sendUserMessage(/selfim-task resume)" --> API
 ```
 
 | Part | Role | Depends on |
 |---|---|---|
-| `core` | subscribes to Pi events, routes them, wraps every call (fail open), knows the run mode, loads templates (standard S-1) | all parts |
-| `tools` | the agent's way to plan, change the plan, set step status, record notes, view history; one-line replies | store, verifier, bus |
-| `task frame · plan outline` | layers 1–2 of the agent's context: title, purpose, task decisions, response rule; step titles with status; re-sent only when changed | store |
-| `steer line` | on each user prompt during an active task; marks a steer pending so plan changes are attributed `by: user` | store |
-| `context shaper` | at Pi's `context` event: replaces each done step's messages with its one-line summary in the request; keeps user prompts and decisions; changes only at done gates, so the prompt cache holds between them | store, step recorder |
-| `gate checker` | checks each transition against recorded data and git (spec §4.4); rejects once, then accepts with a flag; renders the step brief at doing; writes `gate` lines | store, verifier, git reader |
-| `step recorder` | attributes tool calls, failures, files, commits, checks, turns and tokens to the `doing` step, else to unassigned; writes `record` lines on status change, checkpoint and session end | store, git reader |
-| `evidence verifier` | checks "done" evidence against the step record and git; sets `verified` | step recorder, git reader |
-| `UI reporter` | widget, footer status, notifications, the end-of-run summary rendered from records, session entries; nothing reaches the LLM | store |
-| `report builder` | per-step report for `/selfim-task report`; report file in headless mode | store, git reader |
-| `restart controller` | early-restart threshold at turn boundaries; unassigned check; cancels threshold compaction; checkpoint; triggers resume | store, recorder, git reader, bus |
-| `activation builder` | one path for new task, startup and restart: renders the task frame, plan outline, step brief and git check from whatever data exists (spec §4.5) | store, git reader |
-| `/selfim-task` | list, resume, new, report, done, drop, preview; runs `newSession` for restarts | store, builders |
-| `task store` | appends events, replays them, derives states (active, abandoned, goal done, current step) | — |
-| `git reader` | read-only git queries | — |
-| `trailer injector` | adds `Task:` / `Step:` trailers to `git commit` commands it can parse safely | store |
-| `bus publisher` | announces task facts and `context_owner: task` | — |
+| **Activate task** | picks the task (carried-over id, env id, the only open task, or the list), marks it active, checks it against git; flags abandoned tasks; announces `context_owner` | store, git reader |
+| **Build model context** | before each LLM call: task frame, plan outline, step context with done steps collapsed, activation note on the first call, steer line on a new user message (marks a steer pending). Request only, never stored | store, renderer |
+| **Check tool call** | `task_*` calls through the gates (one-line replies, step brief at doing); trailers on `git commit`; done gate over `step_restart_pct` signals a restart | gates, store, restart rule |
+| **Record turn** | the turn's assistant message and tool results → the doing step's record, or unassigned; over `early_restart_pct` signals a restart | step recorder, restart rule |
+| **Intercept compaction** | threshold → cancel and signal a restart; overflow and manual allowed | restart rule |
+| **Finish run** | steer outcome; step records flushed; a pending restart carried out: unassigned check, checkpoint, `/selfim-task resume` or the headless marker | store, restart rule, git reader |
+| **Save on exit** | flushes open step records when a session ends mid-run | step recorder |
+| **Publish change** | on every appended event: rewrites `task.json` and the step files, updates widget, footer, notifications and session entries, publishes bus events; the run summary is the events since the run started | store |
+| task store | appends to the log, replays it, derives states (active, abandoned, goal done, current step) | — |
+| gates + evidence verifier | spec §4.4 and §6.4: checks against step records and git; reject once, then flag | step recorder, git reader |
+| step recorder | per-step counts, files, commits, checks, tokens, text (in memory until flushed) | — |
+| restart rule | one state, restart pending, set by three signals; the signal picks the checkpoint `reason` | — |
+| renderer | renders templates (standard S-1); output cached by the store's `seq`, so unchanged context keeps the prompt cache | store |
+| git reader | read-only git queries | — |
+| `/selfim-task` | list, resume, new, report, done, drop, preview; runs `newSession` for restarts | store |
 
 ## 2. Pipeline steps
 
@@ -89,40 +77,36 @@ flowchart TB
 flowchart TB
   S0(["Pi starts (interactive · RPC · print/JSON)"]) --> S1
 
-  S1["session_start"]:::ev --> M1["store: replay tasks in this worktree, derive states<br/>activate (one path): carried-over id, env id, or the only open task<br/>(held by another live session → warn, don't take over)<br/>→ activate event; activation from existing data; widget + footer<br/>bus: context_owner: task · flag abandoned tasks to the user"]
+  S1["Activate task<br/>session_start"]:::ev --> M1["pick the task · activate event · git check<br/>(held by another live session → warn, don't take over)<br/>flag abandoned tasks"]
 
-  M1 --> S2["input (each prompt)"]:::ev
-  S2 --> M2["steer line (task active, not the starting prompt)<br/>mark steer pending"]
+  M1 --> LOOP
 
-  M2 --> S3["before_agent_start"]:::ev
-  S3 --> M3["task frame + plan outline, only if changed since last seen"]
-
-  M3 --> LOOP
-
-  subgraph LOOP["turns (repeat)"]
+  subgraph LOOP["each run: turns repeat"]
     direction TB
-    T0["context (before each LLM call)"]:::ev --> MT0["context shaper: done steps → one line each<br/>(sent request only; session untouched)"]
-    MT0 --> T1["tool call: task_* tools"]:::ev
-    T1 --> MT1["gate checker: check the transition → reject once, then flag<br/>store: plan / update / step / note / gate events<br/>by: user if steer pending, else agent<br/>doing → step brief · done → mark step for collapse;<br/>over step_restart_pct → restart at this boundary<br/>UI: widget, notify · bus: plan_changed, step_status, gate<br/>one-line reply to the agent"]
-    MT1 --> T2["tool_call: git commit"]:::ev --> MT2["trailer injector: add Task / Step trailers if missing"]
-    MT2 --> T3["tool_execution_end · message_end"]:::ev --> MT3["recorder: attribute tool, failure, files,<br/>check exit code, tokens → doing step or unassigned"]
-    MT3 --> T4["turn_end"]:::ev --> MT4["recorder: turn count · UI: footer<br/>restart controller: over early_restart_pct?<br/>→ unassigned file changes? ask agent once<br/>→ end the run at this boundary"]
+    T0["Build model context<br/>context, before each LLM call"]:::ev --> MT0["frame · outline · step context<br/>done steps collapsed · activation note (first call)<br/>steer line on a new user message → steer pending"]
+    MT0 --> T1["Check tool call<br/>tool_call"]:::ev
+    T1 --> MT1["task_*: gate → reject once, then flag; by: user if steer pending<br/>doing → step brief · done → collapse; over 50% → restart signal<br/>git commit → trailers"]
+    MT1 --> T2["Record turn<br/>turn_end"]:::ev --> MT2["assistant message + tool results → step record<br/>over 70% → restart signal"]
   end
 
-  LOOP --> S4["session_before_compact"]:::ev
-  S4 --> M4["reason threshold → cancel; restart at run end<br/>reason overflow → allow (safety net)<br/>reason manual → allow"]
+  LOOP -. "Pi threshold" .-> S4["Intercept compaction<br/>session_before_compact"]:::ev
+  S4 --> M4["threshold → cancel + restart signal<br/>overflow / manual → allow"]
 
-  M4 --> S5["agent_settled"]:::ev
-  S5 --> M5["steer pending? → steer line (outcome)<br/>restart pending?<br/>→ record lines + checkpoint (HEAD, dirty, next, unassigned)<br/>→ RPC / interactive: sendUserMessage('/selfim-task resume &lt;id&gt;')<br/>→ print / JSON: report file + .restart marker, let Pi exit"]
+  LOOP --> S5["Finish run<br/>agent_settled"]:::ev
+  M4 --> S5
+  S5 --> M5["steer outcome · flush step records<br/>restart pending?<br/>→ unassigned changes? ask once · checkpoint<br/>→ interactive / RPC: sendUserMessage('/selfim-task resume &lt;id&gt;')<br/>→ print / JSON: report + restart marker, let Pi exit"]
 
   M5 --> S6["/selfim-task resume (command)"]:::ev
-  S6 --> M6["newSession(parentSession, task id)<br/>→ session_start activates (from: checkpoint / command)"]
+  S6 --> M6["newSession(parentSession, task id)"]
   M6 --> S1
 
-  M5 --> S7["session_shutdown"]:::ev
-  S7 --> M7["recorder: write open step records"]
+  M5 --> S7["Save on exit<br/>session_shutdown"]:::ev
+  S7 --> M7["flush open step records (mid-run exits)"]
+
+  PUBN["Publish change: every appended event →<br/>task.json + step files · UI · bus"]:::rule
 
   classDef ev fill:#eef,stroke:#88a
+  classDef rule fill:#efe,stroke:#8a8
 ```
 
 **No active task:** only `/selfim-task` and the abandoned-task check run; Pi's auto-compaction works as usual.
