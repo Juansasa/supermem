@@ -9,6 +9,8 @@ This repo holds four separate projects:
 | `selfim-pi-extension/` | selfim's agent-side Pi extension (local-LLM setup) | `selfim-pi-extension/docs/`; the rules below don't apply |
 | `selfim-task-extension/` | Pi extension: task tracking and resume instead of compaction | `selfim-task-extension/docs/`; the rules below don't apply |
 
+Both Pi extensions follow `pi-extension-standards.md`. When a change affects agent-facing text or tunable numbers in either extension, keep it in data per standard S-1.
+
 ## supermem
 
 When working on supermem, keep its logs in `supermem-docs/` current in the same turn something is proposed or concluded:

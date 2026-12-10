@@ -241,12 +241,33 @@ Location: `~/.selfim/slots/` **(my call)**, one file per slot and scope, e.g. `t
 | `families` | command normalization rules |
 | `patterns` | correction, decision and rephrase detection patterns |
 | `note_moments` | which moments prompt a note; caps |
+| `templates` | wording, structure and channel of every injection ([below](#templates-standard-s-1)) |
 
 Scope precedence when several files of the same slot apply: project + model family > project > model family > global; list-type slots (rules, triggers, checks) are merged, with the more specific scope winning on the same record id **(my call)**.
 
 Project identity follows the selfim design: normalized git remote (`host/owner/repo`), falling back to the repo's first-commit sha; folders that aren't git repos are not supported.
 
 Loading: all applicable slots load into memory at session start (trigger patterns precompiled); a slot is reloaded only when its file hash changes. Missing slots mean "no policy" (the mechanism does nothing), never an error.
+
+### Templates (standard S-1)
+
+Follows [standard S-1](../../pi-extension-standards.md#s-1--agent-facing-text-and-tunables-are-data-not-code): the code decides when each injection fires; wording, structure, channel and caps come from the `templates` slot, so changing them needs no rebuild or redeploy. Its tunable numbers already live in data (`budgets`, `limits`, `note_moments`). Built-in defaults ship in the package; the slot's scope precedence above replaces S-1's user/project layering. A missing `templates` slot means the built-in defaults, not "no policy".
+
+| Template | Fires | Placeholders | Default channel |
+|---|---|---|---|
+| `inject_block` | first run of the session | `project`, `n_items`, `tokens`, `rules`, `index` | `message` |
+| `reinject` | after compaction | `rules`, `index`, `purpose` | `message` |
+| `area_hint` | first touch of an area | `area`, `skill`, `hint` | tool result |
+| `gate_warn` | trigger in warn mode | `record_id`, `message`, `family` | tool result |
+| `gate_block` | trigger in block mode | `record_id`, `message`, `override` (interactive only) | block reason |
+| `guard_size` | write/edit/bash over size limit | `kind`, `size`, `limit` | block reason |
+| `guard_output_cap` | tool output over cap | `size`, `limit`, `head`, `tail` | tool result (replaces output) |
+| `guard_thinking_retry` | runaway thinking aborted | `chars`, `limit` | `message` |
+| `guard_loop` | loop detected | `family`, `count` | `message` |
+| `save_state` | context over the save-state threshold | `ctx_pct` | `message` |
+| `note_prompt` | a note moment (interactive) | `moment`, `fields` | `message` |
+
+The teaching text of a pitfall stays in the `triggers` slot (it's learned knowledge); the template only frames it. Every injection's spool event carries `{template, version, hash, channel, chars}`, and `exposed` includes `templates@<scope>`.
 
 ## 7. Behaviour details
 
@@ -275,7 +296,8 @@ Every `session_start` records:
     "schema_ver": 2, "normalizer_ver": "n1", "config_hash": "<hash>",
     "model": "<model id>", "model_family": "<family>"
   },
-  "exposed": { "rules@<scope>": "<hash>", "triggers@<scope>": "<hash>", "limits@<family>": "<hash>" }
+  "exposed": { "rules@<scope>": "<hash>", "triggers@<scope>": "<hash>", "limits@<family>": "<hash>",
+               "templates@<scope>": "<hash>" }
 }
 ```
 
@@ -287,7 +309,7 @@ Each release declares its change kind **(my call)**:
 | `behaviour` | inject, gate, guards, budget logic | an experiment with its own verdict; per-module attribution |
 | `neutral` | refactor, logging, performance | recorded; hook latency watched |
 
-Undeclared counts as `measurement`. A release doesn't mix kinds.
+Undeclared counts as `measurement`. A release doesn't mix kinds. Template and slot edits aren't releases: they're data changes, recorded through `exposed`.
 
 ## 9. Configuration
 
@@ -315,7 +337,7 @@ The extension ships before the selfim core, so it owns its own housekeeping **(m
 
 ## 12. Commands in this phase
 
-`/selfim` (status: enabled, modules, slot versions, last session counts), `/selfim on` / `off`, `/selfim show` (what is injected and which triggers are active, with sizes), `/selfim allow <id>`, `/selfim pause`. `learn`, `benchmark`, `settings`, `drop`, `pin` belong to the selfim core and come later.
+`/selfim` (status: enabled, modules, slot versions, last session counts), `/selfim on` / `off`, `/selfim show` (what is injected and which triggers are active, with sizes), `/selfim allow <id>`, `/selfim pause`, `/selfim preview <template>` (renders a template against the current session, with channel, size and source scope, without injecting it). `learn`, `benchmark`, `settings`, `drop`, `pin` belong to the selfim core and come later.
 
 ## 13. Testing
 
@@ -350,6 +372,7 @@ selfim core (digest, learning, lifecycle, rendering slots, benchmark, ledger agg
 10. This project owns slot formats; scope precedence; identity from normalized remote / first commit.
 11. Content may be inspected in memory for checks; only verdicts stored.
 12. Every failure its own event; collapsing in the digest. `session_start` exempt from the line cap.
+13. Template ids, placeholders and default channels (§6); `templates` as a slot with the usual scope precedence.
 13. Headless mode: blocks final, no note prompts; ticket id only passed in.
 14. Router and subagents out of this phase.
 15. Cleanup: processed markers, retention, size cap, heartbeat sweep; JSONL write path, SQLite after ingest.

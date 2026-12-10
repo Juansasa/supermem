@@ -142,6 +142,29 @@ Every plan change records `by: user | agent`; nothing is deleted, so parked and 
 
 `task_step done` requires evidence: a commit, changed files, or a passing check. The extension **verifies** it with cheap script checks: the commit exists (`git cat-file`), the files really changed (`git status`/`diff`), or the check maps to a recorded tool result with exit code 0 in this task's sessions. Otherwise the step is marked done but flagged `unverified` in the plan view **(my call)**.
 
+### Injections and settings (configurable without a release)
+
+Follows [standard S-1](../../pi-extension-standards.md#s-1--agent-facing-text-and-tunables-are-data-not-code): the code decides when each injection fires; wording, structure, channel and numbers come from `templates.json`. Built-in defaults ship in the package; overrides in `~/.pi/selfim-task/templates.json` (user) and `.pi/selfim-task/templates.json` (project) **(my call)**.
+
+| Template | Fires | Placeholders | Default channel |
+|---|---|---|---|
+| `plan_view` | each run while a task is active; refreshed after each change | `task_id`, `goal`, `goal_n`, `goals_total`, `steps`, `current_step`, `parked`, `unverified` | `message` |
+| `steer` | user prompt while a task is active (not the starting prompt) | `task_id`, `current_step` | `prompt_suffix` |
+| `steer_headless` | same, in headless runs | `task_id`, `current_step` | `prompt_suffix` |
+| `resume` | first run of a session started by a restart or `/selfim-task resume` | `task_id`, `goal`, `steps`, `next_step`, `git_log`, `uncommitted`, `decisions`, `last_failure` | `message` |
+| `plan_current_ask` | before a restart, when the plan isn't current | `task_id`, `current_step` | `message` |
+| `unverified` | `task_step done` whose evidence couldn't be verified | `step`, `evidence` | tool result |
+| `abandoned` | session start with a task untouched for `abandoned_days` | `task_id`, `title`, `days` | `message` |
+
+| Setting | Default |
+|---|---|
+| `early_restart_pct` | 70 |
+| `abandoned_days` | 7 |
+| `resume_git_log_max` | 20 commits |
+| `resume_decisions_max` | 5 |
+
+Every injection's bus event carries `{template, version, hash, channel, chars}`.
+
 ## 7. Checkpoint and restart (replaces auto-compaction)
 
 ```mermaid
@@ -201,6 +224,7 @@ The user: "extension need to support /selfim-task to allow user to select task t
 | `/selfim-task resume <id>` | resume a task in a new session with the resume block |
 | `/selfim-task new [title]` | start a task (the agent plans it on the first prompt) |
 | `/selfim-task done` / `drop <id>` | close a task |
+| `/selfim-task preview <template>` | render a template against the current task, with channel, size and source layer, without injecting it |
 
 If the automatic resume can't tell which task to continue (several open, or none linked to the session), the new session shows the list instead of guessing.
 
@@ -235,17 +259,18 @@ Syncing tasks to a ticketing system, team-visible tasks, the selfim extension's 
 - Whether the new session keeps the same model and settings automatically (not documented for `ctx.newSession`); test it.
 - Ending a run cleanly at `turn_end` once the plan is current (abort vs. letting the run finish naturally).
 - Parsing `git commit` command lines for trailer injection (`-m`, `-F`, heredocs).
+- Which Pi hooks support each template channel (`before_agent_start` for `system` and `message`, `input` for `prompt_suffix`), and whether `.pi/` is safe for project-level extension files.
 
 ## 14. Calls made by Claude
 
 1. Task id from ticket or generated (`T-xxxx`).
 2. Event formats and field length limits.
 3. Git trailers `Task:` / `Step:`, appended by a `tool_call` hook when missing.
-4. Plan view capped at about 20 lines.
+4. Plan view capped at about 20 lines (template `max_lines`).
 5. Steer line on every user prompt during an active task (no detector); headless records the question as a note; enforcement only as a fallback.
 6. Done requires evidence, otherwise flagged unverified.
-7. Early restart at 70% context, at a step boundary.
-8. Abandoned after 7 days.
+7. Early restart at 70% context, at a step boundary (setting `early_restart_pct`).
+8. Abandoned after 7 days (setting `abandoned_days`).
 9. A task starts from a ticket, `/selfim-task new`, or the agent's `task_plan`; no per-session question.
 10. Restart only between runs, at a turn boundary, via the command route; automatic in interactive mode.
 11. Overflow compactions are not cancelled (safety net).
@@ -253,3 +278,4 @@ Syncing tasks to a ticketing system, team-visible tasks, the selfim extension's 
 13. This extension owns context limits while a task is active; selfim's context module backs off.
 14. Evidence for done is verified by script checks.
 15. Git trailers only via the `tool_call` hook; no `.git/hooks`.
+16. Template and setting paths `~/.pi/selfim-task/` and `.pi/selfim-task/`; the template ids, placeholders and default channels in §6.

@@ -116,7 +116,7 @@ flowchart TB
 flowchart LR
   subgraph IN["Inputs"]
     PE["Pi event payloads<br/>(prompt text, tool args,<br/>results, usage)"]
-    SL[("slots/*.json<br/>rules · index · budgets · triggers<br/>rule_checks · facts · limits<br/>area_map · families · patterns<br/>note_moments")]
+    SL[("slots/*.json<br/>rules · index · budgets · triggers<br/>rule_checks · facts · limits<br/>area_map · families · patterns<br/>note_moments · templates")]
     CFG[("pi-extension.json<br/>enabled projects · modules<br/>locations · dev overrides")]
   end
 
