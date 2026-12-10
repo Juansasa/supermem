@@ -28,12 +28,12 @@ flowchart TB
     end
 
     subgraph SHARED["shared parts"]
-      STORE["task store<br/>append log · derive states"]
-      PUB["Publish change<br/>views · UI · bus"]
+      STORE["task store<br/>apply · invariants · atomic save<br/>derive states"]
+      PUB["Publish change<br/>UI · bus"]
       GATE["gates + evidence verifier"]
       REC["step recorder"]
       RR["restart rule<br/>three signals → restart pending"]
-      REN["renderer<br/>templates, cached by seq"]
+      REN["renderer (S-1, S-2)<br/>templates, cached by rev"]
       GIT["git reader"]
     end
 
@@ -62,12 +62,12 @@ flowchart TB
 | **Intercept compaction** | threshold → cancel and signal a restart; overflow and manual allowed | restart rule |
 | **Finish run** | steer outcome; step records flushed; a pending restart carried out: unassigned check, checkpoint, `/selfim-task resume` or the headless marker | store, restart rule, git reader |
 | **Save on exit** | flushes open step records when a session ends mid-run | step recorder |
-| **Publish change** | on every appended event: rewrites `task.json` and the step files, updates widget, footer, notifications and session entries, publishes bus events; the run summary is the events since the run started | store |
-| task store | appends to the log, replays it, derives states (active, abandoned, goal done, current step) | — |
+| **Publish change** | after every saved change: updates widget, footer, notifications and session entries, publishes bus events; the run summary is the events since the run started | store |
+| task store | the single writer: `apply(state, op)`, invariant check, atomic save (temp, fsync, rename, `.bak`), `rev` + 1; loads with schema check and migration; derives states (active, abandoned, concluded, goal done, current step) (spec §5.2) | — |
 | gates + evidence verifier | spec §4.4 and §6.4: checks against step records and git; reject once, then flag | step recorder, git reader |
 | step recorder | per-step counts, files, commits, checks, tokens, text (in memory until flushed) | — |
 | restart rule | one state, restart pending, set by three signals; the signal picks the checkpoint `reason` | — |
-| renderer | renders templates (standard S-1); output cached by the store's `seq`, so unchanged context keeps the prompt cache | store |
+| renderer | renders templates (standards S-1 and S-2: plain labelled lines for the model, never raw data); output cached by the file's `rev`, so unchanged context keeps the prompt cache | store |
 | git reader | read-only git queries | — |
 | `/selfim-task` | list, resume, new, report, done, drop, preview; runs `newSession` for restarts | store |
 
@@ -103,7 +103,7 @@ flowchart TB
   M5 --> S7["Save on exit<br/>session_shutdown"]:::ev
   S7 --> M7["flush open step records (mid-run exits)"]
 
-  PUBN["Publish change: every appended event →<br/>task.json + step files · UI · bus"]:::rule
+  PUBN["Publish change: every saved change →<br/>UI · bus"]:::rule
 
   classDef ev fill:#eef,stroke:#88a
   classDef rule fill:#efe,stroke:#8a8
@@ -126,19 +126,19 @@ flowchart LR
   end
 
   subgraph X["Inside the extension"]
-    REPLAY["replay → stored states<br/>derive: active · abandoned<br/>goal done · current step"]
-    RECD["step records<br/>(memory, flushed on change)"]
-    CHECK["checks<br/>evidence · unassigned · threshold"]
+    REPLAY["load → current state<br/>derive: active · abandoned · concluded<br/>goal done · current step"]
+    RECD["step record<br/>(memory, saved at task_* calls,<br/>checkpoint, run end, exit)"]
+    CHECK["apply + invariants<br/>gates · evidence · unassigned · threshold"]
     BUILD["render templates<br/>task frame · outline · step brief<br/>replies · activation · UI · report"]
   end
 
   subgraph OUT["Outputs"]
-    J[(".pi-tasks/&lt;id&gt;/log.jsonl (truth)<br/>task.json · steps/*.json (views)<br/>task · plan · update · step · record · gate<br/>steer · note · checkpoint · activate · done")]
-    RF[(".pi-tasks/&lt;id&gt;/report.json<br/>.pi-tasks/&lt;id&gt;/restart<br/>(headless only)")]
+    J[(".pi-tasks/&lt;id&gt;.json<br/>current state: task · decisions · goals<br/>steps (open: detail · closed: stats)<br/>counters · checkpoint · holder · rev")]
+    RF[(".pi-tasks/&lt;id&gt;.report.json<br/>.pi-tasks/&lt;id&gt;.restart<br/>(headless only)")]
     TOAGENT["to the agent (small)<br/>task frame · plan outline · step brief<br/>one-line replies · steer line · activation<br/>done steps collapsed to one line"]
     TOUSER["to the user (not in context)<br/>widget · footer · notify<br/>session entries · report"]
-    CMT["git commit trailers<br/>Task: · Step:"]
-    BUSOUT(["pi.events<br/>task_started · plan_changed · step_status<br/>steer · checkpoint · restarted · activated<br/>task_concluded (per-step stats) · context_owner"])
+    CMT["git commits<br/>what · why · Task/Step trailers"]
+    BUSOUT(["pi.events<br/>task_started · plan_changed · step_status<br/>step_closed · steer · gate · checkpoint<br/>restarted · activated · task_concluded<br/>(history lives here) · context_owner"])
   end
 
   subgraph CONS["Consumers"]
@@ -169,13 +169,13 @@ flowchart LR
 
 | Data | Direction | Content | Kept |
 |---|---|---|---|
-| task JSONL | out, then replayed in | plan, step status with evidence and `verified`, step records (counts, file names, commits, check results), steers, plan changes with `by`/`reason`, notes, checkpoints, activations | until the task is finalized (concluded or dropped, then untouched or superseded), then deleted after the report and bus statistics |
-| step records in memory | internal | activity since the last `record` line | flushed on status change, checkpoint, session end |
+| task file | out, then loaded in | current state only: task, decisions, goals, steps (open steps with detail, closed steps with stats), counters, last checkpoint, holder, `rev` | until the task is finalized, then deleted with its `.bak` |
+| step record in memory | internal | activity since the last save | saved at `task_*` calls, checkpoint, run end, session end |
 | report file, restart marker | out (headless) | per-step report; task id to resume | deleted at finalization; marker removed when the starter restarts Pi |
 | git state | in | HEAD, dirty files, diffs, log, trailers | never copied beyond file names and shas |
-| commit trailers | out (into git) | `Task:`, `Step:` | in git history |
+| commits | out (into git) | what (subject), why (body), the diff, `Task:` / `Step:` trailers: the outcome of code steps | in git history |
 | to the agent | out | task frame, plan outline, one-line replies, step brief, steer line, activation; done steps collapsed in the sent request | in Pi's session context; kept to the current step's working set |
 | to the user | out | widget, footer, notifications, session entries, report | in Pi's UI and session entries, never in the LLM context |
 | templates | in | wording, channels, settings | read only; reloaded when the hash changes |
-| bus events | out | discrete facts only | not stored by this extension |
+| bus events | out | discrete facts, including history (plan changes, gates, steers, closed-step stats) | not stored by this extension; selfim keeps them if installed |
 | user prompts | in | trigger the steer line; content not read | never stored |

@@ -267,7 +267,7 @@ Follows [standard S-1](../../pi-extension-standards.md#s-1--agent-facing-text-an
 | `save_state` | context over the save-state threshold | `ctx_pct` | `message` |
 | `note_prompt` | a note moment (interactive) | `moment`, `fields` | `message` |
 
-The teaching text of a pitfall stays in the `triggers` slot (it's learned knowledge); the template only frames it. Every injection's spool event carries `{template, version, hash, channel, chars}`, and `exposed` includes `templates@<scope>`.
+Agent-facing templates follow [standard S-2](../../pi-extension-standards.md#s-2--render-for-the-model-never-dump-data): plain labelled lines, never raw data. The teaching text of a pitfall stays in the `triggers` slot (it's learned knowledge); the template only frames it. Every injection's spool event carries `{template, version, hash, channel, chars}`, and `exposed` includes `templates@<scope>`.
 
 ## 7. Behaviour details
 

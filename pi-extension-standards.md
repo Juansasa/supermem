@@ -90,3 +90,20 @@ A template may later hold two versions and a selection rule (`fixed`, or alterna
 ### Later: tuned by selfim
 
 The template format is a slot format: selfim's core can render template and setting files the same way it renders other slots. Rewriting injection text is then "selfim changes data, never extension code".
+
+## S-2 · Render for the model, never dump data
+
+The user: "is this structure and format optimal for llm ?"
+
+Stored data is shaped for code (JSON, typed, validated). What the model sees is rendered from it by templates, shaped for the model:
+
+| Rule | Why |
+|---|---|
+| **plain labelled lines, one fact per line** (`Done when: …`, `Needs: …`) | quotes, braces and repeated keys cost tokens and carry no meaning; small local models follow labelled lines more reliably than nested structures, and don't echo JSON back |
+| **status as words** (`done`, `doing`, `next`, `parked`, `unverified`), not symbols | symbols can cost several tokens each and are ambiguous to small models. Symbols are fine in the user's UI |
+| **short stable ids** (`T-142`, `S3`), the same in stored data, rendered text and tool parameters | one name per element, so the model never translates between vocabularies |
+| **only what the current work needs**: no statistics, timestamps, hashes, session ids or holder data | those are for the user and selfim |
+| **fixed order and wording**: the stable part first; the same state renders the same text | the prompt cache holds |
+| **caps per block** (lines or chars, as settings) | context stays bounded however much data exists |
+| **tool parameters flat and typed**: ids, enums, length caps, no nested objects; replies one line in the same style | small models fill flat schemas reliably |
+| **exports in two renders**: text when another agent reads it, JSON when a program does | each reader gets its format |
