@@ -18,6 +18,8 @@ It replaces Pi's **automatic** compaction with a checkpoint and an automatic res
 
 ## 3. Overview
 
+Detailed diagrams of the internals, the pipeline per Pi event and the data flow: [architecture.md](architecture.md).
+
 ```mermaid
 flowchart LR
   subgraph PI["Pi session"]
@@ -140,15 +142,17 @@ sequenceDiagram
   participant Git as git
   participant New as new Pi session
 
-  Note over Pi,TX: context reaches the early-restart threshold at a step boundary,<br/>or Pi is about to auto-compact
-  Pi->>TX: session_before_compact (reason: threshold | overflow)
-  TX-->>Pi: cancel
-  TX->>TX: plan current? if not, prompt the agent once to update it
+  Pi->>TX: turn_end (context over early-restart threshold)
+  TX->>TX: plan current? if not, ask the agent once to update it
+  TX->>Pi: end the run at this boundary
+  Note over Pi,TX: if Pi tries to auto-compact first (threshold): cancel.<br/>Overflow: allowed as a safety net.
+  Pi->>TX: agent_settled
   TX->>Git: read HEAD, status, diff --stat
   TX->>TX: write checkpoint event
-  TX->>New: start new session (same model and settings, task id)
-  New->>TX: session_start (reason: new, task id)
-  TX-->>New: resume block: plan + git log since task start + git status + decisions + last failure
+  TX->>Pi: sendUserMessage("/selfim-task resume <id>")
+  Pi->>TX: command handler
+  TX->>New: newSession(parentSession, setup: resume block)
+  New->>TX: session_start
   Note over New: selfim (if installed) adds its rules and index as usual
   New->>New: agent continues with the next step
 ```
