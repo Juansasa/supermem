@@ -126,7 +126,17 @@ The user: "this should be exposed to llm so it can decide how to update each if 
 
 ### Steers
 
-When a user prompt doesn't fit the current step (no mention of the step or goal, different area), the extension adds one line: "this may change the plan; update it with `task_update` if so". The check is a script; it costs tokens only when it fires **(my call)**. Every plan change records `by: user | agent`; nothing is deleted, so parked and dropped steps stay visible.
+The user: "an injected command when sterring message arrive + 'update plans if needed, if not prompt user for decision' would be enough".
+
+Every user prompt while a task is active counts as a possible steer; there is no detector to tune. The prompt that starts the task, and prompts with no active task, are left alone. The extension adds one line with the prompt:
+
+> User input during task `<id>`: update the plan with `task_update` if this changes it; if unsure, ask the user before continuing.
+
+- **The agent decides.** Nothing is blocked and no reply is forced.
+- **Headless:** no user to ask, so the agent records the question with `task_note` and follows its best reading **(my call)**.
+- **Measured, not enforced:** a `steer` bus event says whether the prompt was followed by a `by: user` plan change before the run ended. If agents turn out to ignore the line, the fallback is to enforce it (block the first non-`task_*` tool call once) **(my call)**.
+
+Every plan change records `by: user | agent`; nothing is deleted, so parked and dropped steps stay visible.
 
 ### Done needs evidence
 
@@ -205,7 +215,7 @@ If the automatic resume can't tell which task to continue (several open, or none
 
 ## 10. Events on the bus (for selfim or anything else)
 
-Discrete facts only: `task_started`, `plan_changed {op, by}`, `step_done {evidence_kind}`, `checkpoint {reason, ctx_pct}`, `restarted`, `resumed {from, steps_redone}`, `task_done {goals, steps, replans, user_steers, sessions}`, `task_dropped`. selfim can measure resume quality from these (e.g. steps redone after a resume, time to first progress).
+Discrete facts only: `task_started`, `plan_changed {op, by}`, `step_done {evidence_kind}`, `steer {plan_changed, asked_user}`, `checkpoint {reason, ctx_pct}`, `restarted`, `resumed {from, steps_redone}`, `task_done {goals, steps, replans, user_steers, sessions}`, `task_dropped`. selfim can measure resume quality from these (e.g. steps redone after a resume, time to first progress).
 
 ## 11. Robustness
 
@@ -232,7 +242,7 @@ Syncing tasks to a ticketing system, team-visible tasks, the selfim extension's 
 2. Event formats and field length limits.
 3. Git trailers `Task:` / `Step:`, appended by a `tool_call` hook when missing.
 4. Plan view capped at about 20 lines.
-5. Script-based steer detection with a one-line nudge.
+5. Steer line on every user prompt during an active task (no detector); headless records the question as a note; enforcement only as a fallback.
 6. Done requires evidence, otherwise flagged unverified.
 7. Early restart at 70% context, at a step boundary.
 8. Abandoned after 7 days.

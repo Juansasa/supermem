@@ -18,7 +18,7 @@ flowchart TB
     subgraph LLM["LLM-facing"]
       TOOLS["tools<br/>task_plan · task_update · task_step<br/>task_note · task_view"]
       VIEW["plan view<br/>compact, refreshed on change"]
-      STEER["steer detector<br/>prompt vs. current step"]
+      STEER["steer line<br/>on each user prompt mid-task"]
     end
 
     subgraph CONT["continuity"]
@@ -52,7 +52,7 @@ flowchart TB
 | `core` | subscribes to Pi events, routes them, wraps every call (fail open), knows the run mode | all parts |
 | `tools` | the LLM's way to plan, change the plan, set step status, record notes, view history | store, evidence checker, bus |
 | `plan view` | the compact plan in context, refreshed after each change | store, git reader |
-| `steer detector` | one-line nudge when a prompt doesn't fit the current step | store |
+| `steer line` | on each user prompt during an active task: "update the plan if needed; if unsure, ask the user" | store, bus |
 | `restart controller` | early-restart threshold at turn boundaries; cancels auto-compaction at threshold; checkpoint; triggers resume | store, git reader, bus |
 | `resume block builder` | the context a new session starts with | store, git reader |
 | `/selfim-task` | list, resume, new, done, drop; runs `newSession` for restarts | store, resume block builder |
@@ -71,7 +71,7 @@ flowchart TB
   S1["session_start"]:::ev --> M1["core: mode; open tasks in this worktree?<br/>resume pending (task id from command, env or marker)?<br/>→ yes: resume block into context, plan view on<br/>bus: context_owner: task (if a task is active)<br/>flag abandoned tasks (untouched N days)"]
 
   M1 --> S2["input (each prompt)"]:::ev
-  S2 --> M2["steer detector: prompt fits current step?<br/>no → one line: 'this may change the plan'"]
+  S2 --> M2["steer line (task active, not the starting prompt):<br/>'update the plan if needed; if unsure, ask the user'"]
 
   M2 --> S3["before_agent_start"]:::ev
   S3 --> M3["plan view: current goal and steps in context"]
@@ -110,7 +110,7 @@ flowchart TB
 flowchart LR
   subgraph IN["Inputs"]
     LLMIN["LLM tool calls<br/>task_plan · task_update<br/>task_step · task_note"]
-    PROMPT["user prompts<br/>(steer check only)"]
+    PROMPT["user prompts<br/>(trigger the steer line)"]
     CTXU["context usage<br/>getContextUsage()"]
     GITIN[("git<br/>HEAD · status · diff --stat<br/>log since task start · commits")]
     START["task id from ticket<br/>env SELFIM_TASK · flag · command"]
@@ -125,9 +125,9 @@ flowchart LR
   subgraph OUT["Outputs"]
     J[(".pi-tasks/&lt;id&gt;.jsonl<br/>task · plan · update · step<br/>note · checkpoint · resume · done")]
     MK[(".pi-tasks/&lt;id&gt;.restart<br/>(print/JSON only)")]
-    TOAGENT["to the agent<br/>plan view · resume block<br/>steer nudge · 'update the plan' ask"]
+    TOAGENT["to the agent<br/>plan view · resume block<br/>steer line · 'update the plan' ask"]
     CMT["git commit trailers<br/>Task: · Step:"]
-    BUSOUT(["pi.events<br/>task_started · plan_changed · step_done<br/>checkpoint · restarted · resumed<br/>task_done · context_owner"])
+    BUSOUT(["pi.events<br/>task_started · plan_changed · step_done<br/>steer · checkpoint · restarted · resumed<br/>task_done · context_owner"])
   end
 
   subgraph CONS["Consumers"]
@@ -157,4 +157,4 @@ flowchart LR
 | commit trailers | out (into git) | `Task:`, `Step:` | in git history |
 | plan view, resume block | out (to the agent) | built fresh from replay + git | in Pi's own session, not stored by the extension |
 | bus events | out | discrete facts only | not stored by this extension |
-| user prompts | in | used for the steer check | never stored |
+| user prompts | in | trigger the steer line; content not read | never stored |
