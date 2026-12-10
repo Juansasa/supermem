@@ -107,10 +107,41 @@ The record is kept in memory and written as one `record` line when the step chan
 | From | To | By |
 |---|---|---|
 | — | open | a ticket id passed in, `/selfim-task new`, or the agent's first `task_plan` |
-| open | done | `/selfim-task done`, or the agent's `task_update complete` once all goals are done; in interactive mode the user confirms **(my call)** |
+| open | done | `/selfim-task done`, or the agent's `task_update complete` once all goals are done and no step is unverified (§4.4); in interactive mode the user confirms **(my call)** |
 | open | dropped | `/selfim-task drop` |
 
 When all goals are done, the plan view says so and suggests closing. On done or drop, the summary and bus statistics are computed first, then the task file is deleted.
+
+### 4.4 Gates: who decides what
+
+Every transition is a **gate**: a known moment with known data. The agent decides meaning; the extension checks what can be known for certain and briefs the agent just in time. The user: "leveraging the advanctage of each state gate".
+
+| LLM decides | Extension owns |
+|---|---|
+| whether work needs a task; goals, steps, order, `done_when` | memory across sessions, counting, timing |
+| that a step is done, and its evidence | verifying evidence against the step record and git |
+| what a steer means for the plan | attribution (`by`), recording, persistence |
+| why a step is blocked | when to restart (the agent can't judge its own context) |
+| | what is in the agent's context (§6.5), reporting to the user |
+
+| Gate | LLM decides | Extension checks / derives | Brief at the gate |
+|---|---|---|---|
+| **open** | whether the work needs a task (tool description says when) | id, `head`, activation; warns if an open task has a similar title | — |
+| **plan** (`task_plan`) | goals, steps, order, `done_when` | every step has a checkable `done_when`; step count within `plan_steps_max` (else "group into goals"); rejects once if malformed | — |
+| **left → doing** | which step | one `doing`; starts the step record; git status as baseline | `step_brief`: the step, its `done_when`, and its last failure or block reason if it was redone or blocked before |
+| **doing → done** | that it's done, and the evidence | verifies (§6.4); **unverified: rejected once** with the exact gap, then accepted with `verified: false` | next step and its `done_when` (one line) |
+| **doing → blocked** | why, and `kind` ∈ {needs_user, external, unknown} | `needs_user`: user notified (interactive) or question noted (headless) | — |
+| **plan change** (`task_update`) | what changes, and why | sets `by`; a `done` step can't be dropped; weakening a `done_when` after a failed check is flagged and shown to the user | — |
+| **steer** | whether and how the plan changes | trigger, attribution, outcome | steer line |
+| **restart** | only updates the plan when asked | thresholds, timing, checkpoint, new session | `plan_current_ask` only with unassigned file changes |
+| **resume** | continues from the current step | builds the resume block; checks it against git: HEAD moved, or a done step's files changed outside the task, gets a one-line note | resume block |
+| **complete** | proposes closing | all goals done **and** no unverified steps, else lists what's open; user confirms (interactive) | — |
+
+**Rules for every gate:**
+- **No LLM inside the extension.** Checks are scripts over recorded data and git: deterministic, cheap, measurable.
+- **Reject once, then flag.** One cheap self-correction per gate; an override is accepted, flagged, and visible to the user. Never a deadlock.
+- **Brief at the gate, not all the time.** Guidance for a step appears when the step starts, not in the standing context.
+- **Every rejection and override is recorded** (a `gate` line and bus event), so templates and thresholds can be tuned per gate.
 
 **Active:** a task is active in a session only after a `resume` event with that session's id. At a normal startup with exactly one open task in the worktree, it's activated (`from: startup`); with several, the user gets the list; headless runs use the id passed in. If the task's last `resume` belongs to another session whose Pi process is still alive, the extension warns and doesn't take the task over.
 
@@ -146,11 +177,12 @@ Every line carries `ts`, `sid` and `v`:
 | `task` | `id`, `title`, `head`, `ticket?` (only when `id` was generated) |
 | `plan` | `goals[]` with their steps (`id`, `title`, `done_when`), `by` |
 | `update` | `op` (§6.2), target ids, new values, `by` ∈ {user, agent} (set by the extension, §6.3), `reason?` |
-| `step` | `step`, `status`, `evidence?` (`commit`, `files` or `check`), `verified?`, `reason?` (blocked) |
+| `step` | `step`, `status`, `evidence?` (`commit`, `files` or `check`), `verified?`, `reason?` and `kind?` (blocked) |
+| `gate` | `gate`, `step?`, `result` ∈ {rejected, overridden, flagged}, `why` (short) |
 | `record` | `step` (or `unassigned`), the counts and lists of §4.2 since the previous `record` line for that step |
 | `steer` | `outcome` ∈ {plan_changed, question_noted, none} |
 | `note` | `kind` ∈ {decision, blocker, question, failure}, short fields |
-| `checkpoint` | `reason` ∈ {early_restart, threshold_cancelled, user_resume}, `ctx_pct`, `head`, `dirty[]`, `next`, `unassigned` |
+| `checkpoint` | `reason` ∈ {step_boundary, early_restart, threshold_cancelled, user_resume}, `ctx_pct`, `head`, `dirty[]`, `next`, `unassigned` |
 | `resume` | `from` ∈ {checkpoint, command, startup, env} |
 | `done` / `drop` | `by`, `reason?` |
 
@@ -166,7 +198,7 @@ Field values are short (titles ≤ 120 chars, notes ≤ 300, file lists ≤ 50 n
 
 ### 6.1 Plan view (small, in context)
 
-The agent's context gets only what it needs to act: the current step, its `done_when`, the next steps, and counts. Full history comes from `task_view` on demand. The view is re-sent only when it changed since the agent last saw it **(my call)**:
+The standing layer of the agent's context (§6.5): only what it needs to act: the current step, its `done_when`, the next steps, and counts. Full history comes from `task_view` on demand. The view is re-sent only when it changed since the agent last saw it **(my call)**:
 
 ```
 T-142 · G1 1/2 · 2 of 4 done · ⚠ S2 unverified
@@ -182,7 +214,7 @@ next: S4 README section · parked: S5
 | `task_update` | change the plan, one operation per call: `add_step`, `edit_step`, `reorder`, `drop_step`, `park`, `unpark`, `split`, `merge`, `add_goal`, `edit_goal`, `drop_goal`, `switch_focus`, `complete`; with `reason` | one line: what changed, the current step |
 | `task_step` | set a step's status: `doing`, `done` (with evidence), `blocked` (with reason) | one line: verified or not, the next step |
 | `task_note` | record a decision, blocker, question or failure | `ok` |
-| `task_view` | full plan, step records and history on demand | the full view (only when asked) |
+| `task_view` | full plan and history, or one step's record (`task_view S1`), on demand | the full view (only when asked) |
 
 The user: "this should be exposed to llm so it can decide how to update each if the user steer away from intended plan which is a common occurence".
 
@@ -211,7 +243,29 @@ Nothing is deleted, so parked and dropped steps stay visible.
 | `files` | the files appear in the step's record and differ from the task's `head` (`git diff <head>`) |
 | `check:<family>` | the step's record has that command family with exit code 0, after the step's last file change |
 
-Otherwise the step is done but `verified: false`, shown as unverified to the agent and the user **(my call)**.
+Otherwise the first attempt is rejected with the exact gap (e.g. "helm.lint not run since the last file change"). If the agent repeats it, the step is done with `verified: false`, shown as unverified to the agent and the user **(my call)**.
+
+### 6.5 Context at step level
+
+The user: "Ensure we disign so the agent always have just enough information for it's work at the subtask level so we dont polute the context".
+
+The extension shapes what is **sent** to the model before each LLM call (Pi's `context` event: it changes the request, never the stored session). What the agent sees at any time:
+
+| Layer | Content | In context |
+|---|---|---|
+| standing | task line, current step, its `done_when`, next steps, counts (the plan view) | always, ~3 lines |
+| current step | everything since the step became `doing`: tool calls, outputs, failed attempts, notes | in full |
+| done steps | each collapsed to one line from its record: `✔ S1 add templates/pdb.yaml · 3f2a1c · templates/pdb.yaml` | collapsed |
+| user words | user prompts (including steers) and decisions (`task_note decision`) | kept verbatim, short |
+| before the task | messages from before the task started, including other extensions' injected blocks | kept |
+| on demand | full plan and history (`task_view`), a step's record (`task_view S1`), git, files | only when the agent asks |
+| never | other tasks, reports, UI content, raw records | — |
+
+- **When it collapses:** only at the **doing → done** gate, for that step's messages. Between gates the sent messages don't change, so the prompt cache holds; each step costs one cache break, at its end **(my call)**.
+- **Kept inside a collapsed step:** user prompts and decision notes. Assistant text, tool calls and tool outputs are replaced by the one-line summary. Other extensions' messages inside the step (e.g. selfim warnings) collapse with it.
+- **Nothing is lost:** the stored session is untouched. If a later step needs a detail, the agent re-reads the file or asks `task_view S<n>`.
+- **Measured:** re-reads of files from collapsed steps are counted, to see whether collapsing removes something the agent still needs. `collapse_done_steps` turns it off.
+- **Restart at a step boundary first:** when context passes `step_restart_pct` (default 50% **(my call)**) at a **done** gate, the restart happens there: the new session starts clean on the next step. `early_restart_pct` (70%) at any turn boundary stays as the backstop for a single step that grows too large.
 
 ## 7. Reporting to the user (outside the agent's context)
 
@@ -238,6 +292,9 @@ Follows [standard S-1](../../pi-extension-standards.md#s-1--agent-facing-text-an
 | `steer` | user prompt while a task is active (not the starting prompt) | `task_id`, `current_step` | `prompt_suffix` |
 | `steer_headless` | same, in headless runs | `task_id`, `current_step` | `prompt_suffix` |
 | `resume` | first run of a session started by a restart or `/selfim-task resume` | `task_id`, `goal`, `steps`, `next_step`, `done_when`, `git_log`, `uncommitted`, `decisions`, `last_failure` | `message` |
+| `step_brief` | left → doing gate | `step`, `title`, `done_when`, `last_failure`, `block_reason` | tool result |
+| `step_collapsed` | one line per done step in the sent context | `step`, `title`, `commits`, `files`, `verified` | replaces the step's messages |
+| `gate_reject` | a gate rejects once | `gate`, `step`, `why` | tool result |
 | `plan_current_ask` | before a restart, when unassigned file changes exist | `task_id`, `current_step`, `unassigned_files` | `message` |
 | `all_goals_done` | every goal derived done | `task_id` | `message` |
 | `abandoned` | session start with a task untouched for `abandoned_days` | `task_id`, `title`, `days` | `ui` |
@@ -245,7 +302,10 @@ Follows [standard S-1](../../pi-extension-standards.md#s-1--agent-facing-text-an
 
 | Setting | Default |
 |---|---|
-| `early_restart_pct` | 70 |
+| `step_restart_pct` | 50 (at a done gate) |
+| `early_restart_pct` | 70 (at any turn boundary) |
+| `collapse_done_steps` | on |
+| `plan_steps_max` | 12 per goal |
 | `abandoned_days` | 7 |
 | `resume_git_log_max` | 20 commits |
 | `resume_decisions_max` | 5 |
@@ -287,7 +347,8 @@ sequenceDiagram
 
 | Trigger | Behaviour | Checkpoint `reason` |
 |---|---|---|
-| **early restart** (the real mechanism) | as above. While a task is active, the extension raises Pi's `compaction.reserveTokens` for the session so Pi's own threshold sits above the early-restart threshold and rarely fires **(my call; verify the setting can be adjusted at runtime, else document it as a required setting)** | `early_restart` |
+| **step boundary** (preferred) | at a doing → done gate with context over `step_restart_pct`: the run ends after the step is recorded; the new session starts clean on the next step | `step_boundary` |
+| **early restart** (backstop) | as above. While a task is active, the extension raises Pi's `compaction.reserveTokens` for the session so Pi's own threshold sits above the early-restart threshold and rarely fires **(my call; verify the setting can be adjusted at runtime, else document it as a required setting)** | `early_restart` |
 | **Pi auto-compaction, threshold** | cancelled; the run is ended at the next turn boundary and the restart happens on `agent_settled` | `threshold_cancelled` |
 | **Pi auto-compaction, overflow** | **not cancelled**: cancelling an overflow compaction drops the failed turn's work with no retry. Pi compacts as a safety net; the next `turn_end` then restarts | `early_restart` |
 | **`/selfim-task resume`** by the user | new session with the resume block | `user_resume` |
@@ -329,7 +390,7 @@ If the automatic resume can't tell which task to continue (several open, or none
 
 ## 12. Events on the bus (for selfim or anything else)
 
-Discrete facts only: `task_started`, `plan_changed {op, by}`, `step_status {from, to, verified, evidence_kind}`, `steer {outcome}`, `checkpoint {reason, ctx_pct}`, `restarted`, `resumed {from, steps_redone}`, `task_done {goals, steps, steps_verified, replans, user_steers, sessions, unassigned_files, per_step: [{turns, tools, fail, tok_in, tok_out, redone}]}`, `task_dropped`. selfim can measure resume quality (steps redone after a resume, time to first progress) and step cost from these.
+Discrete facts only: `task_started`, `plan_changed {op, by}`, `step_status {from, to, verified, evidence_kind}`, `steer {outcome}`, `gate {gate, result}`, `collapsed {step, msgs, chars_saved}`, `checkpoint {reason, ctx_pct}`, `restarted`, `resumed {from, steps_redone}`, `task_done {goals, steps, steps_verified, replans, user_steers, sessions, unassigned_files, per_step: [{turns, tools, fail, tok_in, tok_out, redone}]}`, `task_dropped`. selfim can measure resume quality (steps redone after a resume, time to first progress) and step cost from these.
 
 ## 13. Robustness
 
@@ -351,6 +412,7 @@ Syncing tasks to a ticketing system, team-visible tasks, the selfim extension's 
 - Parsing `git commit` command lines for trailer injection (`-m`, `-F`, heredocs), and file names from bash commands for step records.
 - Which Pi hooks support each template channel (`before_agent_start` for `system` and `message`, `input` for `prompt_suffix`), and whether `.pi/` is safe for project-level extension files.
 - That `appendEntry` entries and UI calls stay out of the LLM context in the pinned Pi version, and which UI calls are no-ops in RPC mode.
+- The `context` event for collapsing: that a changed message list keeps the prompt cache from the first changed message on, how it interacts with Pi's own compaction, and how to map messages to a step span reliably (by tool-call ids between gate events).
 
 ## 16. Calls made by Claude
 
@@ -372,3 +434,6 @@ Syncing tasks to a ticketing system, team-visible tasks, the selfim extension's 
 16. This extension owns context limits while a task is active; selfim's context module backs off.
 17. User reporting only through Pi's UI and session entries, never through the agent's context.
 18. Template and setting paths `~/.pi/selfim-task/` and `.pi/selfim-task/`; template ids, placeholders and default channels in §8.
+19. Gates: reject once, then flag; no LLM inside the extension; brief at the gate; weakening a `done_when` after a failed check is flagged.
+20. Context at step level: done steps collapsed in the sent context at their done gate (stored session untouched); user words and decisions kept verbatim.
+21. Restart preferred at a step boundary over 50% context; 70% at any turn boundary as the backstop.

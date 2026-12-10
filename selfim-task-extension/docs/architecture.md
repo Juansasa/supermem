@@ -7,7 +7,7 @@ Diagrams for the [spec](spec.md): how the extension is built inside, which part 
 ```mermaid
 flowchart TB
   subgraph PI["Pi runtime"]
-    EV["Pi events<br/>session_start · input · before_agent_start<br/>tool_call · tool_execution_end · message_end · turn_end<br/>session_before_compact · agent_settled · session_shutdown"]
+    EV["Pi events<br/>session_start · input · before_agent_start · context<br/>tool_call · tool_execution_end · message_end · turn_end<br/>session_before_compact · agent_settled · session_shutdown"]
     API["ExtensionAPI<br/>registerTool · registerCommand · sendMessage<br/>sendUserMessage · getContextUsage · newSession (commands only)<br/>ui: setWidget · setStatus · notify · appendEntry"]
   end
 
@@ -19,6 +19,7 @@ flowchart TB
       TOOLS["tools<br/>task_plan · task_update<br/>task_step · task_note · task_view"]
       VIEW["plan view<br/>re-sent only when changed"]
       STEER["steer line<br/>on each user prompt mid-task"]
+      SHAPE["context shaper<br/>done steps → one line each<br/>(sent context only)"]
     end
 
     subgraph USER["to the user (not in context)"]
@@ -29,6 +30,7 @@ flowchart TB
     subgraph STEPS["steps"]
       REC["step recorder<br/>activity → doing step or unassigned"]
       EVD["evidence verifier<br/>against the step record + git"]
+      GATE["gate checker<br/>reject once, then flag<br/>step brief at doing"]
     end
 
     subgraph CONT["continuity"]
@@ -67,6 +69,8 @@ flowchart TB
 | `tools` | the agent's way to plan, change the plan, set step status, record notes, view history; one-line replies | store, verifier, bus |
 | `plan view` | current step, `done_when`, next steps, counts; re-sent only when changed | store |
 | `steer line` | on each user prompt during an active task; marks a steer pending so plan changes are attributed `by: user` | store |
+| `context shaper` | at Pi's `context` event: replaces each done step's messages with its one-line summary in the request; keeps user prompts and decisions; changes only at done gates, so the prompt cache holds between them | store, step recorder |
+| `gate checker` | checks each transition against recorded data and git (spec §4.4); rejects once, then accepts with a flag; renders the step brief at doing; writes `gate` lines | store, verifier, git reader |
 | `step recorder` | attributes tool calls, failures, files, commits, checks, turns and tokens to the `doing` step, else to unassigned; writes `record` lines on status change, checkpoint and session end | store, git reader |
 | `evidence verifier` | checks "done" evidence against the step record and git; sets `verified` | step recorder, git reader |
 | `UI reporter` | widget, footer status, notifications, session entries; nothing reaches the LLM | store |
@@ -97,7 +101,9 @@ flowchart TB
 
   subgraph LOOP["turns (repeat)"]
     direction TB
-    T1["tool call: task_* tools"]:::ev --> MT1["store: plan / update / step / note events<br/>by: user if steer pending, else agent<br/>verifier: check evidence → verified<br/>UI: widget, notify · bus: plan_changed, step_status<br/>one-line reply to the agent"]
+    T0["context (before each LLM call)"]:::ev --> MT0["context shaper: done steps → one line each<br/>(sent request only; session untouched)"]
+    MT0 --> T1["tool call: task_* tools"]:::ev
+    T1 --> MT1["gate checker: check the transition → reject once, then flag<br/>store: plan / update / step / note / gate events<br/>by: user if steer pending, else agent<br/>doing → step brief · done → mark step for collapse;<br/>over step_restart_pct → restart at this boundary<br/>UI: widget, notify · bus: plan_changed, step_status, gate<br/>one-line reply to the agent"]
     MT1 --> T2["tool_call: git commit"]:::ev --> MT2["trailer injector: add Task / Step trailers if missing"]
     MT2 --> T3["tool_execution_end · message_end"]:::ev --> MT3["recorder: attribute tool, failure, files,<br/>check exit code, tokens → doing step or unassigned"]
     MT3 --> T4["turn_end"]:::ev --> MT4["recorder: turn count · UI: footer<br/>restart controller: over early_restart_pct?<br/>→ unassigned file changes? ask agent once<br/>→ end the run at this boundary"]
@@ -143,9 +149,9 @@ flowchart LR
   end
 
   subgraph OUT["Outputs"]
-    J[(".pi-tasks/&lt;id&gt;.jsonl<br/>task · plan · update · step · record<br/>steer · note · checkpoint · resume · done")]
+    J[(".pi-tasks/&lt;id&gt;.jsonl<br/>task · plan · update · step · record · gate<br/>steer · note · checkpoint · resume · done")]
     RF[(".pi-tasks/&lt;id&gt;.report.json<br/>.pi-tasks/&lt;id&gt;.restart<br/>(headless only)")]
-    TOAGENT["to the agent (small)<br/>plan view · one-line replies<br/>steer line · resume block"]
+    TOAGENT["to the agent (small)<br/>plan view · one-line replies · step brief<br/>steer line · resume block<br/>done steps collapsed to one line"]
     TOUSER["to the user (not in context)<br/>widget · footer · notify<br/>session entries · report"]
     CMT["git commit trailers<br/>Task: · Step:"]
     BUSOUT(["pi.events<br/>task_started · plan_changed · step_status<br/>steer · checkpoint · restarted · resumed<br/>task_done (per-step stats) · context_owner"])
@@ -184,7 +190,7 @@ flowchart LR
 | report file, restart marker | out (headless) | per-step report; task id to resume | deleted at done/drop; marker removed when the starter restarts Pi |
 | git state | in | HEAD, dirty files, diffs, log, trailers | never copied beyond file names and shas |
 | commit trailers | out (into git) | `Task:`, `Step:` | in git history |
-| to the agent | out | plan view, one-line replies, steer line, resume block | in Pi's session context; kept small |
+| to the agent | out | plan view, one-line replies, step brief, steer line, resume block; done steps collapsed in the sent request | in Pi's session context; kept to the current step's working set |
 | to the user | out | widget, footer, notifications, session entries, report | in Pi's UI and session entries, never in the LLM context |
 | templates | in | wording, channels, settings | read only; reloaded when the hash changes |
 | bus events | out | discrete facts only | not stored by this extension |
