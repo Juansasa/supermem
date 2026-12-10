@@ -12,6 +12,100 @@ Its main job is **consistent data collection**. The user: "From harness perspect
 
 Its second job is to **apply learned policy** (inject, warn/block, guard, route) from data it reads, so that later selfim learning can steer the agent without touching extension code.
 
+## Overview
+
+```mermaid
+flowchart LR
+  subgraph START["Who starts Pi"]
+    U["you at Pi's terminal<br/>(interactive)"]
+    H["any process with a task<br/>(headless, optional ticket id)"]
+  end
+
+  subgraph PI["Pi session (local model)"]
+    L["agent loop<br/>prompts · tool calls · model requests"]
+    subgraph EXT["selfim-pi-extension (one extension)"]
+      direction TB
+      C["capture · interventions"]
+      I["inject · context"]
+      G["gate · guards"]
+      N["notes · commands"]
+    end
+    L <-- "Pi events" --> EXT
+  end
+
+  subgraph HOME["~/.selfim"]
+    S[("slots/*.json<br/>policy: rules, triggers,<br/>limits, budgets, maps")]
+    SP[("spool/&lt;sid&gt;.jsonl<br/>discrete events")]
+    J[("spool/&lt;sid&gt;.judgment.jsonl<br/>abstract text, by ref")]
+    M[("manifest · heartbeat<br/>processed markers")]
+  end
+
+  subgraph LATER["Consumers (outside this project)"]
+    T["test ingest script (now)"]
+    CORE["selfim core (later):<br/>digest · learn · render slots"]
+    DB[("SQLite<br/>analysis")]
+  end
+
+  U --> PI
+  H --> PI
+  S -- "read at session start<br/>(in memory, reload on hash change)" --> EXT
+  EXT -- "append" --> SP
+  EXT -- "append (redacted)" --> J
+  EXT <--> M
+  SP --> T --> DB
+  SP --> CORE --> DB
+  CORE -. "renders" .-> S
+```
+
+The extension is the fixed **mechanism**: it observes the agent loop, writes discrete evidence, and applies whatever **policy** the slots contain. Learning happens outside it (the selfim core, later), which renders new slots that the next session reads. Planners and ticketing systems sit outside the picture: they can only start Pi and pass a ticket id.
+
+### One session, step by step
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor Starter as You / starter
+  participant Pi as Pi agent loop
+  participant Ext as selfim extension
+  participant Home as ~/.selfim
+
+  Starter->>Pi: start session (interactive or headless + ticket)
+  Pi->>Ext: session_start
+  Ext->>Home: read slots, sweep stale heartbeats, write heartbeat
+  Ext->>Home: spool: session_start (env, exposed)
+  Starter->>Pi: prompt
+  Pi->>Ext: before_agent_start (first run only)
+  Ext-->>Pi: inject header + rules + index (within budget)
+  Pi->>Ext: input
+  Ext->>Home: spool: prompt / intervention (correction, decision, rephrase)
+  loop each tool call
+    Pi->>Ext: tool_call
+    Ext-->>Pi: gate (warn / block) · guards (limits)
+    Ext->>Home: spool: tool_call, gate, guard
+    Pi->>Ext: tool result
+    Ext->>Home: spool: tool_result, fix, rule_check, fact_check
+  end
+  Pi->>Ext: message_end / turn_end
+  Ext->>Home: spool: usage (tokens, latency), turn_end
+  Ext-->>Pi: note prompt or budget steer (if needed)
+  Pi->>Ext: agent_settled
+  Ext->>Home: spool: run_end
+  Pi->>Ext: session_shutdown
+  Ext->>Home: spool: session_end · remove heartbeat
+```
+
+### Data lifecycle
+
+```mermaid
+flowchart LR
+  E["event in a hook"] --> W["append to spool<br/>(≤300 B, redacted)"]
+  W --> R["session ends<br/>(or killed → swept at next start)"]
+  R --> I["consumer ingests<br/>→ SQLite"]
+  I --> P["writes &lt;sid&gt;.processed"]
+  P --> D["deleted after N days"]
+  R -. "not ingested" .-> K["kept up to size cap,<br/>oldest first, warning in /selfim"]
+```
+
 ## 2. Context
 
 - **Pi:** the open-source coding agent `earendil-works/pi` (MIT), npm `@earendil-works/pi-coding-agent`, docs at pi.dev. Extensions are in-process TypeScript modules receiving `pi: ExtensionAPI`; distributed as Pi packages (npm or git).
