@@ -38,7 +38,7 @@ flowchart TB
     end
 
     TOOLS["task_* tools"]
-    CMD["/selfim-task<br/>list · resume · new · report<br/>done · drop · preview"]
+    CMD["/selfim-task<br/>list · resume · new<br/>report · preview"]
   end
 
   EV --> CORE --> HOOKS
@@ -69,44 +69,153 @@ flowchart TB
 | restart rule | one state, restart pending, set by three signals; the signal picks the checkpoint `reason` | — |
 | renderer | renders templates (standards S-1 and S-2: plain labelled lines for the model, never raw data); output cached by the file's `rev`, so unchanged context keeps the prompt cache | store |
 | git reader | read-only git queries | — |
-| `/selfim-task` | list, resume, new, report, done, drop, preview; runs `newSession` for restarts | store |
+| `/selfim-task` | list, resume, new, report, preview; runs `newSession` for restarts | store |
 
-## 2. Pipeline steps
+## 2. Workflow: how the hook points are wired
+
+### 2.1 Wiring
+
+Each hook point reads and writes through the task store; nothing else touches the task file. Publish change is the only path to the UI and the bus; Build model context is the only path into the model's request.
 
 ```mermaid
-flowchart TB
-  S0(["Pi starts (interactive · RPC · print/JSON)"]) --> S1
-
-  S1["Activate task<br/>session_start"]:::ev --> M1["pick the task · activate event · git check<br/>(held by another live session → warn, don't take over)<br/>flag abandoned tasks"]
-
-  M1 --> LOOP
-
-  subgraph LOOP["each run: turns repeat"]
-    direction TB
-    T0["Build model context<br/>context, before each LLM call"]:::ev --> MT0["frame · outline · step context<br/>done steps collapsed · activation note (first call)<br/>steer line on a new user message → steer pending"]
-    MT0 --> T1["Check tool call<br/>tool_call"]:::ev
-    T1 --> MT1["task_*: gate → reject once, then flag; by: user if steer pending<br/>doing → step brief · done → collapse; over 50% → restart signal<br/>git commit → trailers"]
-    MT1 --> T2["Record turn<br/>turn_end"]:::ev --> MT2["assistant message + tool results → step record<br/>over 70% → restart signal"]
+flowchart LR
+  subgraph PIE["Pi events"]
+    E1(["session_start"])
+    E2(["context<br/>(before each LLM call)"])
+    E3(["tool_call"])
+    E4(["turn_end"])
+    E5(["session_before_compact"])
+    E6(["agent_settled"])
+    E7(["session_shutdown"])
+    E8(["/selfim-task resume"])
   end
 
-  LOOP -. "Pi threshold" .-> S4["Intercept compaction<br/>session_before_compact"]:::ev
-  S4 --> M4["threshold → cancel + restart signal<br/>overflow / manual → allow"]
+  subgraph HP["Hook points"]
+    H1["Activate task"]
+    H2["Build model context"]
+    H3["Check tool call"]
+    H4["Record turn"]
+    H5["Intercept compaction"]
+    H6["Finish run"]
+    H7["Save on exit"]
+  end
 
-  LOOP --> S5["Finish run<br/>agent_settled"]:::ev
-  M4 --> S5
-  S5 --> M5["steer outcome · flush step records<br/>restart pending?<br/>→ unassigned changes? ask once · checkpoint<br/>→ interactive / RPC: sendUserMessage('/selfim-task resume &lt;id&gt;')<br/>→ print / JSON: report + restart marker, let Pi exit"]
+  subgraph CORE["Shared state"]
+    ST["task store<br/>apply · invariants · atomic save"]
+    F[(".pi-tasks/&lt;id&gt;.json")]
+    MEM["in memory<br/>step record · steer pending<br/>restart pending · run start rev"]
+    RR{"restart rule"}
+    PUB["Publish change"]
+  end
 
-  M5 --> S6["/selfim-task resume (command)"]:::ev
-  S6 --> M6["newSession(parentSession, task id)"]
-  M6 --> S1
+  subgraph OUT["Outputs"]
+    REQ["model request<br/>frame · outline · step context<br/>collapsed steps · steer line"]
+    TR["tool replies<br/>one line · step brief · gate reject"]
+    GITW["git commit command<br/>+ Task/Step trailers"]
+    UI["user UI<br/>widget · footer · notify · run summary"]
+    BUS(["pi.events → selfim"])
+    NS["new session<br/>(or headless marker)"]
+  end
 
-  M5 --> S7["Save on exit<br/>session_shutdown"]:::ev
-  S7 --> M7["flush open step records (mid-run exits)"]
+  GIT[("git<br/>HEAD · status · log · trailers")]
 
-  PUBN["Publish change: every saved change →<br/>UI · bus"]:::rule
+  E1 --> H1
+  E2 --> H2
+  E3 --> H3
+  E4 --> H4
+  E5 --> H5
+  E6 --> H6
+  E7 --> H7
+  E8 --> NS
 
-  classDef ev fill:#eef,stroke:#88a
-  classDef rule fill:#efe,stroke:#8a8
+  H1 -- "activate op (holder, from)" --> ST
+  H1 -- "check" --> GIT
+  H2 -- "read (cached by rev)" --> ST
+  H2 -- "new user message → set" --> MEM
+  H2 --> REQ
+  H3 -- "task_* ops" --> ST
+  H3 -- "evidence" --> GIT
+  H3 -- "read steer pending → by" --> MEM
+  H3 --> TR
+  H3 --> GITW
+  H3 -- "done gate > 50%" --> RR
+  H4 -- "attribute activity" --> MEM
+  H4 -- "> 70%" --> RR
+  H5 -- "threshold" --> RR
+  RR -- "restart pending" --> MEM
+  H6 -- "flush record · steer outcome<br/>checkpoint ops" --> ST
+  H6 -- "read" --> MEM
+  H6 -- "HEAD · dirty" --> GIT
+  H6 -- "restart pending" --> NS
+  H7 -- "flush record" --> ST
+
+  ST <--> F
+  ST --> PUB
+  PUB --> UI
+  PUB --> BUS
+  NS -. "next session" .-> E1
+```
+
+| Hook point | Reads | Writes (through the store unless noted) | Signals |
+|---|---|---|---|
+| **Activate task** | task files in the worktree, git | holder and `from`; flags abandoned tasks | `context_owner` on the bus |
+| **Build model context** | task file (cached by `rev`), the request's messages | nothing to the file; the model request; steer pending (memory) | — |
+| **Check tool call** | task file, step record, git, steer pending | plan, step, note and drop ops; trailers into the commit command; tool replies | restart (done gate over `step_restart_pct`) |
+| **Record turn** | the turn's message and tool results | step record and unassigned counter (memory) | restart (over `early_restart_pct`) |
+| **Intercept compaction** | compaction reason | — | restart (threshold) |
+| **Finish run** | memory, git | record flush, steer outcome, checkpoint; run summary via Publish change | carries out a pending restart |
+| **Save on exit** | memory | record flush | — |
+| **Publish change** | the saved change, the `rev` at run start | UI, bus | — |
+
+### 2.2 One session, start to restart
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Pi
+  participant H as Hook points
+  participant S as Task store + file
+  participant G as git
+  participant M as Model
+  participant U as User UI / bus
+
+  Pi->>H: session_start → Activate task
+  H->>S: activate (holder, from)
+  H->>G: HEAD moved? files changed outside the task?
+  S-->>U: Publish change: widget, footer, context_owner
+
+  loop each LLM call
+    Pi->>H: context → Build model context
+    H->>S: read state (cached by rev)
+    H->>M: frame · outline · step context · collapsed steps · steer line
+    M->>Pi: tool calls
+    Pi->>H: tool_call → Check tool call
+    alt task_* call
+      H->>S: apply op (gate: reject once, then flag)
+      H->>G: verify evidence (done)
+      S-->>U: Publish change: widget, notify, bus
+      H->>M: one-line reply or step brief
+    else git commit
+      H->>Pi: command with Task/Step trailers
+    end
+    Pi->>H: turn_end → Record turn
+    H->>H: activity → doing step's record; check 70%
+  end
+
+  opt Pi threshold compaction
+    Pi->>H: session_before_compact → Intercept compaction (cancel)
+  end
+
+  Pi->>H: agent_settled → Finish run
+  H->>S: flush record, steer outcome
+  S-->>U: run summary
+  opt restart pending (done gate > 50%, > 70%, or threshold)
+    H->>G: HEAD, dirty files
+    H->>S: checkpoint
+    H->>Pi: sendUserMessage("/selfim-task resume <id>")
+    Pi->>Pi: newSession(parentSession, task id)
+    Note over Pi: the new session starts again at Activate task
+  end
 ```
 
 **No active task:** only `/selfim-task` and the abandoned-task check run; Pi's auto-compaction works as usual.
