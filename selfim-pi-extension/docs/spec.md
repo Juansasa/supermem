@@ -57,6 +57,8 @@ flowchart LR
   CORE -. "renders" .-> S
 ```
 
+Detailed diagrams of the internals, the pipeline per Pi event and the data flow: [architecture.md](architecture.md).
+
 The extension is the fixed **mechanism**: it observes the agent loop, writes discrete evidence, and applies whatever **policy** the slots contain. Learning happens outside it (the selfim core, later), which renders new slots that the next session reads. Planners and ticketing systems sit outside the picture: they can only start Pi and pass a ticket id.
 
 ### One session, step by step
