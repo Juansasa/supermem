@@ -7,59 +7,76 @@ Diagrams for the [spec](spec.md): how the extension is built inside, which part 
 ```mermaid
 flowchart TB
   subgraph PI["Pi runtime"]
-    EV["Pi events<br/>session_start · input · before_agent_start<br/>tool_call · tool_execution_end · turn_end<br/>session_before_compact · agent_settled · session_shutdown"]
-    API["ExtensionAPI<br/>registerTool · registerCommand · sendMessage<br/>sendUserMessage · getContextUsage · newSession (commands only)"]
+    EV["Pi events<br/>session_start · input · before_agent_start<br/>tool_call · tool_execution_end · message_end · turn_end<br/>session_before_compact · agent_settled · session_shutdown"]
+    API["ExtensionAPI<br/>registerTool · registerCommand · sendMessage<br/>sendUserMessage · getContextUsage · newSession (commands only)<br/>ui: setWidget · setStatus · notify · appendEntry"]
   end
 
   subgraph TX["selfim-task-extension"]
     direction TB
-    CORE["core<br/>event router · fail-open wrapper · mode<br/>(interactive · RPC · print/JSON)"]
+    CORE["core<br/>event router · fail-open wrapper · mode<br/>(interactive · RPC · print/JSON) · templates"]
 
-    subgraph LLM["LLM-facing"]
-      TOOLS["tools<br/>task_plan · task_update · task_step<br/>task_note · task_view"]
-      VIEW["plan view<br/>compact, refreshed on change"]
+    subgraph AGENT["to the agent (small)"]
+      TOOLS["tools<br/>task_plan · task_update<br/>task_step · task_note · task_view"]
+      VIEW["plan view<br/>re-sent only when changed"]
       STEER["steer line<br/>on each user prompt mid-task"]
     end
 
+    subgraph USER["to the user (not in context)"]
+      UIR["UI reporter<br/>widget · footer · notify · session entries"]
+      REP["report builder<br/>/selfim-task report · report file (headless)"]
+    end
+
+    subgraph STEPS["steps"]
+      REC["step recorder<br/>activity → doing step or unassigned"]
+      EVD["evidence verifier<br/>against the step record + git"]
+    end
+
     subgraph CONT["continuity"]
-      RST["restart controller<br/>threshold check · plan-current check<br/>checkpoint · resume"]
-      RB["resume block builder<br/>plan + git log + git status<br/>decisions + last failure"]
-      CMD["/selfim-task<br/>list · resume · new · done · drop"]
+      RST["restart controller<br/>threshold · unassigned check<br/>checkpoint · resume"]
+      RB["resume block builder"]
+      CMD["/selfim-task<br/>list · resume · new · report<br/>done · drop · preview"]
     end
 
     subgraph SVC["services"]
-      STORE["task store<br/>append + replay JSONL"]
-      GIT["git reader<br/>HEAD · status · diff --stat · log<br/>commit exists"]
-      TRL["trailer injector<br/>rewrites git commit commands"]
-      EVD["evidence checker<br/>commit · files · tool exit 0"]
-      BUS["bus publisher<br/>pi.events"]
+      STORE["task store<br/>append + replay JSONL<br/>derive states"]
+      GIT["git reader<br/>HEAD · status · diff · log"]
+      TRL["trailer injector"]
+      BUS["bus publisher"]
     end
   end
 
   EV --> CORE
-  CORE --> LLM
+  CORE --> AGENT
+  CORE --> USER
+  CORE --> STEPS
   CORE --> CONT
-  LLM --> SVC
+  AGENT --> SVC
+  USER --> SVC
+  STEPS --> SVC
   CONT --> SVC
   TOOLS -- "registerTool" --> API
   VIEW -- "in context" --> API
+  UIR -- "ui.* · appendEntry" --> API
   CMD -- "registerCommand · newSession" --> API
   RST -- "sendUserMessage(/selfim-task resume)" --> API
 ```
 
 | Part | Role | Depends on |
 |---|---|---|
-| `core` | subscribes to Pi events, routes them, wraps every call (fail open), knows the run mode | all parts |
-| `tools` | the LLM's way to plan, change the plan, set step status, record notes, view history | store, evidence checker, bus |
-| `plan view` | the compact plan in context, refreshed after each change | store, git reader |
-| `steer line` | on each user prompt during an active task: "update the plan if needed; if unsure, ask the user" | store, bus |
-| `restart controller` | early-restart threshold at turn boundaries; cancels auto-compaction at threshold; checkpoint; triggers resume | store, git reader, bus |
+| `core` | subscribes to Pi events, routes them, wraps every call (fail open), knows the run mode, loads templates (standard S-1) | all parts |
+| `tools` | the agent's way to plan, change the plan, set step status, record notes, view history; one-line replies | store, verifier, bus |
+| `plan view` | current step, `done_when`, next steps, counts; re-sent only when changed | store |
+| `steer line` | on each user prompt during an active task; marks a steer pending so plan changes are attributed `by: user` | store |
+| `step recorder` | attributes tool calls, failures, files, commits, checks, turns and tokens to the `doing` step, else to unassigned; writes `record` lines on status change, checkpoint and session end | store, git reader |
+| `evidence verifier` | checks "done" evidence against the step record and git; sets `verified` | step recorder, git reader |
+| `UI reporter` | widget, footer status, notifications, session entries; nothing reaches the LLM | store |
+| `report builder` | per-step report for `/selfim-task report`; report file in headless mode | store, git reader |
+| `restart controller` | early-restart threshold at turn boundaries; unassigned check; cancels threshold compaction; checkpoint; triggers resume | store, recorder, git reader, bus |
 | `resume block builder` | the context a new session starts with | store, git reader |
-| `/selfim-task` | list, resume, new, done, drop; runs `newSession` for restarts | store, resume block builder |
-| `task store` | appends events, replays them into current state | — |
+| `/selfim-task` | list, resume, new, report, done, drop, preview; runs `newSession` for restarts | store, builders |
+| `task store` | appends events, replays them, derives states (active, abandoned, goal done, current step) | — |
 | `git reader` | read-only git queries | — |
 | `trailer injector` | adds `Task:` / `Step:` trailers to `git commit` commands it can parse safely | store |
-| `evidence checker` | verifies "done" evidence | git reader, store |
 | `bus publisher` | announces task facts and `context_owner: task` | — |
 
 ## 2. Pipeline steps
@@ -68,36 +85,36 @@ flowchart TB
 flowchart TB
   S0(["Pi starts (interactive · RPC · print/JSON)"]) --> S1
 
-  S1["session_start"]:::ev --> M1["core: mode; open tasks in this worktree?<br/>resume pending (task id from command, env or marker)?<br/>→ yes: resume block into context, plan view on<br/>bus: context_owner: task (if a task is active)<br/>flag abandoned tasks (untouched N days)"]
+  S1["session_start"]:::ev --> M1["store: replay tasks in this worktree, derive states<br/>activate: resume pending, task id from env, or exactly one open task<br/>(held by another live session → warn, don't take over)<br/>→ resume event; resume block; widget + footer<br/>bus: context_owner: task · flag abandoned tasks to the user"]
 
   M1 --> S2["input (each prompt)"]:::ev
-  S2 --> M2["steer line (task active, not the starting prompt):<br/>'update the plan if needed; if unsure, ask the user'"]
+  S2 --> M2["steer line (task active, not the starting prompt)<br/>mark steer pending"]
 
   M2 --> S3["before_agent_start"]:::ev
-  S3 --> M3["plan view: current goal and steps in context"]
+  S3 --> M3["plan view, only if changed since last seen"]
 
   M3 --> LOOP
 
   subgraph LOOP["turns (repeat)"]
     direction TB
-    T1["tool call: task_* tools"]:::ev --> MT1["store: append plan / step / note events<br/>evidence checker: verify 'done'<br/>plan view: refresh · bus: plan_changed, step_done"]
+    T1["tool call: task_* tools"]:::ev --> MT1["store: plan / update / step / note events<br/>by: user if steer pending, else agent<br/>verifier: check evidence → verified<br/>UI: widget, notify · bus: plan_changed, step_status<br/>one-line reply to the agent"]
     MT1 --> T2["tool_call: git commit"]:::ev --> MT2["trailer injector: add Task / Step trailers if missing"]
-    MT2 --> T3["tool_execution_end"]:::ev --> MT3["evidence checker: remember exit codes for checks"]
-    MT3 --> T4["turn_end"]:::ev --> MT4["restart controller: context over early-restart threshold?<br/>→ plan current? if not, ask agent once to update<br/>→ end the run at this boundary"]
+    MT2 --> T3["tool_execution_end · message_end"]:::ev --> MT3["recorder: attribute tool, failure, files,<br/>check exit code, tokens → doing step or unassigned"]
+    MT3 --> T4["turn_end"]:::ev --> MT4["recorder: turn count · UI: footer<br/>restart controller: over early_restart_pct?<br/>→ unassigned file changes? ask agent once<br/>→ end the run at this boundary"]
   end
 
   LOOP --> S4["session_before_compact"]:::ev
   S4 --> M4["reason threshold → cancel; restart at run end<br/>reason overflow → allow (safety net)<br/>reason manual → allow"]
 
   M4 --> S5["agent_settled"]:::ev
-  S5 --> M5["restart pending?<br/>→ write checkpoint (git HEAD, dirty files, next step)<br/>→ RPC / interactive: sendUserMessage('/selfim-task resume &lt;id&gt;')<br/>→ print / JSON: write .restart marker, let Pi exit"]
+  S5 --> M5["steer pending? → steer line (outcome)<br/>restart pending?<br/>→ record lines + checkpoint (HEAD, dirty, next, unassigned)<br/>→ RPC / interactive: sendUserMessage('/selfim-task resume &lt;id&gt;')<br/>→ print / JSON: report file + .restart marker, let Pi exit"]
 
   M5 --> S6["/selfim-task resume (command)"]:::ev
   S6 --> M6["newSession(parentSession, setup: resume block)<br/>→ new session starts at session_start"]
   M6 --> S1
 
   M5 --> S7["session_shutdown"]:::ev
-  S7 --> M7["nothing to save: every change was already appended"]
+  S7 --> M7["recorder: write open step records"]
 
   classDef ev fill:#eef,stroke:#88a
 ```
@@ -109,41 +126,52 @@ flowchart TB
 ```mermaid
 flowchart LR
   subgraph IN["Inputs"]
-    LLMIN["LLM tool calls<br/>task_plan · task_update<br/>task_step · task_note"]
+    LLMIN["agent tool calls<br/>task_plan · task_update<br/>task_step · task_note"]
+    ACT["agent activity<br/>tool calls · exit codes · files<br/>usage · turns"]
     PROMPT["user prompts<br/>(trigger the steer line)"]
     CTXU["context usage<br/>getContextUsage()"]
-    GITIN[("git<br/>HEAD · status · diff --stat<br/>log since task start · commits")]
+    GITIN[("git<br/>HEAD · status · diff · log<br/>commits and trailers")]
     START["task id from ticket<br/>env SELFIM_TASK · flag · command"]
+    TPL[("templates.json<br/>built-in · user · project")]
   end
 
   subgraph X["Inside the extension"]
-    REPLAY["replay → current plan state"]
-    CHECK["checks<br/>evidence · plan current · threshold"]
-    BUILD["build plan view<br/>build resume block"]
+    REPLAY["replay → stored states<br/>derive: active · abandoned<br/>goal done · current step"]
+    RECD["step records<br/>(memory, flushed on change)"]
+    CHECK["checks<br/>evidence · unassigned · threshold"]
+    BUILD["render templates<br/>plan view · replies · resume<br/>UI · report"]
   end
 
   subgraph OUT["Outputs"]
-    J[(".pi-tasks/&lt;id&gt;.jsonl<br/>task · plan · update · step<br/>note · checkpoint · resume · done")]
-    MK[(".pi-tasks/&lt;id&gt;.restart<br/>(print/JSON only)")]
-    TOAGENT["to the agent<br/>plan view · resume block<br/>steer line · 'update the plan' ask"]
+    J[(".pi-tasks/&lt;id&gt;.jsonl<br/>task · plan · update · step · record<br/>steer · note · checkpoint · resume · done")]
+    RF[(".pi-tasks/&lt;id&gt;.report.json<br/>.pi-tasks/&lt;id&gt;.restart<br/>(headless only)")]
+    TOAGENT["to the agent (small)<br/>plan view · one-line replies<br/>steer line · resume block"]
+    TOUSER["to the user (not in context)<br/>widget · footer · notify<br/>session entries · report"]
     CMT["git commit trailers<br/>Task: · Step:"]
-    BUSOUT(["pi.events<br/>task_started · plan_changed · step_done<br/>steer · checkpoint · restarted · resumed<br/>task_done · context_owner"])
+    BUSOUT(["pi.events<br/>task_started · plan_changed · step_status<br/>steer · checkpoint · restarted · resumed<br/>task_done (per-step stats) · context_owner"])
   end
 
   subgraph CONS["Consumers"]
-    STARTER["whatever started Pi<br/>(headless: reads marker, restarts)"]
+    STARTER["whatever started Pi<br/>(headless: report, marker)"]
     SELFIM["selfim extension<br/>(optional: records discrete facts)"]
     SUMMARY["last commit message / PR<br/>(optional summary at done)"]
   end
 
-  LLMIN --> CHECK --> J
   START --> REPLAY
-  J --> REPLAY --> BUILD --> TOAGENT
+  J --> REPLAY
+  LLMIN --> CHECK --> J
+  ACT --> RECD --> J
+  RECD --> CHECK
+  GITIN --> RECD
+  GITIN --> CHECK
   PROMPT --> CHECK
   CTXU --> CHECK
-  GITIN --> CHECK
-  GITIN --> BUILD
-  CHECK --> MK --> STARTER
+  REPLAY --> BUILD
+  RECD --> BUILD
+  TPL --> BUILD
+  BUILD --> TOAGENT
+  BUILD --> TOUSER
+  BUILD --> RF --> STARTER
   LLMIN --> CMT
   CHECK --> BUSOUT --> SELFIM
   J -. "at done" .-> SUMMARY
@@ -151,10 +179,13 @@ flowchart LR
 
 | Data | Direction | Content | Kept |
 |---|---|---|---|
-| task JSONL | out, then replayed in | plan, step status, plan changes with `by`/`reason`, notes, checkpoints, resumes | until the task is done or dropped, then deleted (optional summary to the last commit or PR) |
-| restart marker | out | task id to resume | removed when the starter restarts Pi |
-| git state | in | HEAD, dirty files, diff stats, log, commit existence | never copied; read live |
+| task JSONL | out, then replayed in | plan, step status with evidence and `verified`, step records (counts, file names, commits, check results), steers, plan changes with `by`/`reason`, notes, checkpoints, resumes | until the task is done or dropped, then deleted after the report and bus statistics |
+| step records in memory | internal | activity since the last `record` line | flushed on status change, checkpoint, session end |
+| report file, restart marker | out (headless) | per-step report; task id to resume | deleted at done/drop; marker removed when the starter restarts Pi |
+| git state | in | HEAD, dirty files, diffs, log, trailers | never copied beyond file names and shas |
 | commit trailers | out (into git) | `Task:`, `Step:` | in git history |
-| plan view, resume block | out (to the agent) | built fresh from replay + git | in Pi's own session, not stored by the extension |
+| to the agent | out | plan view, one-line replies, steer line, resume block | in Pi's session context; kept small |
+| to the user | out | widget, footer, notifications, session entries, report | in Pi's UI and session entries, never in the LLM context |
+| templates | in | wording, channels, settings | read only; reloaded when the hash changes |
 | bus events | out | discrete facts only | not stored by this extension |
 | user prompts | in | trigger the steer line; content not read | never stored |

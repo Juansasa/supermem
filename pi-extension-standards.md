@@ -49,7 +49,7 @@ One file per extension:
 |---|---|
 | `version` | free label, bumped by whoever edits the text; recorded on every injection |
 | `enabled` | `false` skips the injection; the mechanism still runs and records that it would have fired |
-| `channel` | `system` (appended to the system prompt; every change invalidates the prompt cache), `message` (a separate context message), `prompt_suffix` (attached to the user's prompt) |
+| `channel` | to the agent: `system` (appended to the system prompt; every change invalidates the prompt cache), `message` (a separate context message), `prompt_suffix` (attached to the user's prompt), tool result. To the user only: `ui` (widget, footer status, notification or session entry; never sent to the LLM) |
 | `text` | wording with `{placeholders}` from the injection point's declared list |
 | `sections` | for structured blocks: which parts, in which order |
 | `max_lines` / `max_chars` | hard caps; over-cap output is cut, and the cut is recorded |
