@@ -17,13 +17,13 @@ flowchart TB
 
     subgraph AGENT["to the agent (small)"]
       TOOLS["tools<br/>task_plan · task_update<br/>task_step · task_note · task_view"]
-      VIEW["plan view<br/>re-sent only when changed"]
+      VIEW["task frame · plan outline<br/>re-sent only when changed"]
       STEER["steer line<br/>on each user prompt mid-task"]
       SHAPE["context shaper<br/>done steps → one line each<br/>(sent context only)"]
     end
 
     subgraph USER["to the user (not in context)"]
-      UIR["UI reporter<br/>widget · footer · notify · session entries"]
+      UIR["UI reporter<br/>widget · footer · notify<br/>run summary · session entries"]
       REP["report builder<br/>/selfim-task report · report file (headless)"]
     end
 
@@ -67,13 +67,13 @@ flowchart TB
 |---|---|---|
 | `core` | subscribes to Pi events, routes them, wraps every call (fail open), knows the run mode, loads templates (standard S-1) | all parts |
 | `tools` | the agent's way to plan, change the plan, set step status, record notes, view history; one-line replies | store, verifier, bus |
-| `plan view` | current step, `done_when`, next steps, counts; re-sent only when changed | store |
+| `task frame · plan outline` | layers 1–2 of the agent's context: title, purpose, task decisions, response rule; step titles with status; re-sent only when changed | store |
 | `steer line` | on each user prompt during an active task; marks a steer pending so plan changes are attributed `by: user` | store |
 | `context shaper` | at Pi's `context` event: replaces each done step's messages with its one-line summary in the request; keeps user prompts and decisions; changes only at done gates, so the prompt cache holds between them | store, step recorder |
 | `gate checker` | checks each transition against recorded data and git (spec §4.4); rejects once, then accepts with a flag; renders the step brief at doing; writes `gate` lines | store, verifier, git reader |
 | `step recorder` | attributes tool calls, failures, files, commits, checks, turns and tokens to the `doing` step, else to unassigned; writes `record` lines on status change, checkpoint and session end | store, git reader |
 | `evidence verifier` | checks "done" evidence against the step record and git; sets `verified` | step recorder, git reader |
-| `UI reporter` | widget, footer status, notifications, session entries; nothing reaches the LLM | store |
+| `UI reporter` | widget, footer status, notifications, the end-of-run summary rendered from records, session entries; nothing reaches the LLM | store |
 | `report builder` | per-step report for `/selfim-task report`; report file in headless mode | store, git reader |
 | `restart controller` | early-restart threshold at turn boundaries; unassigned check; cancels threshold compaction; checkpoint; triggers resume | store, recorder, git reader, bus |
 | `resume block builder` | the context a new session starts with | store, git reader |
@@ -95,7 +95,7 @@ flowchart TB
   S2 --> M2["steer line (task active, not the starting prompt)<br/>mark steer pending"]
 
   M2 --> S3["before_agent_start"]:::ev
-  S3 --> M3["plan view, only if changed since last seen"]
+  S3 --> M3["task frame + plan outline, only if changed since last seen"]
 
   M3 --> LOOP
 
@@ -145,13 +145,13 @@ flowchart LR
     REPLAY["replay → stored states<br/>derive: active · abandoned<br/>goal done · current step"]
     RECD["step records<br/>(memory, flushed on change)"]
     CHECK["checks<br/>evidence · unassigned · threshold"]
-    BUILD["render templates<br/>plan view · replies · resume<br/>UI · report"]
+    BUILD["render templates<br/>task frame · outline · step brief<br/>replies · resume · UI · report"]
   end
 
   subgraph OUT["Outputs"]
-    J[(".pi-tasks/&lt;id&gt;.jsonl<br/>task · plan · update · step · record · gate<br/>steer · note · checkpoint · resume · done")]
-    RF[(".pi-tasks/&lt;id&gt;.report.json<br/>.pi-tasks/&lt;id&gt;.restart<br/>(headless only)")]
-    TOAGENT["to the agent (small)<br/>plan view · one-line replies · step brief<br/>steer line · resume block<br/>done steps collapsed to one line"]
+    J[(".pi-tasks/&lt;id&gt;/log.jsonl (truth)<br/>task.json · steps/*.json (views)<br/>task · plan · update · step · record · gate<br/>steer · note · checkpoint · resume · done")]
+    RF[(".pi-tasks/&lt;id&gt;/report.json<br/>.pi-tasks/&lt;id&gt;/restart<br/>(headless only)")]
+    TOAGENT["to the agent (small)<br/>task frame · plan outline · step brief<br/>one-line replies · steer line · resume block<br/>done steps collapsed to one line"]
     TOUSER["to the user (not in context)<br/>widget · footer · notify<br/>session entries · report"]
     CMT["git commit trailers<br/>Task: · Step:"]
     BUSOUT(["pi.events<br/>task_started · plan_changed · step_status<br/>steer · checkpoint · restarted · resumed<br/>task_done (per-step stats) · context_owner"])
@@ -190,7 +190,7 @@ flowchart LR
 | report file, restart marker | out (headless) | per-step report; task id to resume | deleted at done/drop; marker removed when the starter restarts Pi |
 | git state | in | HEAD, dirty files, diffs, log, trailers | never copied beyond file names and shas |
 | commit trailers | out (into git) | `Task:`, `Step:` | in git history |
-| to the agent | out | plan view, one-line replies, step brief, steer line, resume block; done steps collapsed in the sent request | in Pi's session context; kept to the current step's working set |
+| to the agent | out | task frame, plan outline, one-line replies, step brief, steer line, resume block; done steps collapsed in the sent request | in Pi's session context; kept to the current step's working set |
 | to the user | out | widget, footer, notifications, session entries, report | in Pi's UI and session entries, never in the LLM context |
 | templates | in | wording, channels, settings | read only; reloaded when the hash changes |
 | bus events | out | discrete facts only | not stored by this extension |

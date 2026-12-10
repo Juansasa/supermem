@@ -30,7 +30,7 @@ flowchart LR
     subgraph TX["selfim-task-extension"]
       TOOLS["tools: task_plan · task_update<br/>task_step · task_note · task_view"]
       REC["step recorder<br/>activity → current step"]
-      VIEW["plan view (small)"]
+      VIEW["task frame · plan outline<br/>step brief (small)"]
       UI["widget · footer · notify<br/>/selfim-task report"]
       CK["checkpoint + restart<br/>(replaces auto-compaction)"]
     end
@@ -39,7 +39,7 @@ flowchart LR
     UI --> U
   end
 
-  J[(".pi-tasks/&lt;task&gt;.jsonl<br/>plan, step and record events<br/>(working dir, git-excluded)")]
+  J[(".pi-tasks/&lt;task&gt;/<br/>log.jsonl · task.json · steps/*.json<br/>(working dir, git-excluded)")]
   G[("git<br/>commits with Task/Step trailers<br/>live status for uncommitted work")]
   BUS(["pi.events"])
   SELFIM["selfim extension<br/>(optional)"]
@@ -59,13 +59,20 @@ flowchart LR
 
 A **task** has one or more **goals**; a goal has **steps** (subtasks). The LLM plans them and changes them as work goes. The user: "a task can have multiple steps and goals which llm can decide and plan so we can tick off".
 
-**Stored vs. derived:** only events are stored. Every state below is either set by an event or derived from events and live git; derived states are never written.
+**Stored vs. derived:** events in the log are the truth; the task and step files are views written from them (§5). Every state below is either set by an event or derived from events and live git; derived states are never written to the log.
 
-| Element | Stored fields | Derived |
+| Element | Set by events | Derived |
 |---|---|---|
-| task | `id`, `title`, `head` (git commit at start), `ticket?`, `status` ∈ {open, done, dropped} | `active` (bound to a live session), `abandoned` (last event older than `abandoned_days`), progress counts |
+| task | `id`, `title`, `purpose` (one line: why), `head` (git commit at start), `ticket?`, `status` ∈ {open, done, dropped}, task-scoped decisions | `active` (bound to a live session), `abandoned` (last event older than `abandoned_days`), progress counts |
 | goal | `id` (`G1`…), `title`, dropped or not | `done`: every step of the goal is `done` or `dropped` (a `parked` step keeps it open) |
-| step | `id` (`S1`…), `goal`, `title`, `done_when`, `order`, `status` | `current`, `verified`, its record (§4.2) |
+| step | `id` (`S1`…), `goal`, `title`, `done_when`, `needs` (step ids), `order`, `status`, `evidence`, `result`, step-scoped notes | `current`, `verified`, its record (§4.2) |
+
+**A step is a self-contained unit.** Everything needed to work on it, report it or hand it over is in its step file: what it is, what it needs, how it's judged done, what happened, and what it produced. The user: "perhaps it's best to store subtasks in a way that execution of task kept organized and is easy to send and manage".
+
+| Field | Set by | Used for |
+|---|---|---|
+| `needs` | the agent, when planning | the step brief includes the `result` of each step it needs, and nothing else from those steps |
+| `result` | the agent, at the done gate: one line on what the step produced (e.g. "PDB at templates/pdb.yaml; minAvailable from values.pdb.minAvailable") | the collapsed line in context, briefs of later steps, resume, report |
 
 ### 4.1 Step states
 
@@ -80,7 +87,7 @@ A **task** has one or more **goals**; a goal has **steps** (subtasks). The LLM p
 | any but done | dropped | `task_update drop_step` |
 | done | doing | `task_step doing` again: counted as **redone** |
 
-**Current step:** the `doing` step; otherwise the first `left` step of the focused goal, by order. It's used by the plan view, steers, checkpoints and the resume block.
+**Current step:** the `doing` step; otherwise the first `left` step of the focused goal, by order. It's used by the plan outline, steers, checkpoints and the resume block.
 
 **`done_when`**: what will count as evidence for this step, set when it's planned: `commit`, `files`, or `check:<command family>` (e.g. `check:helm.lint`). Task-level acceptance is replaced by this per-step field **(my call)**.
 
@@ -95,12 +102,12 @@ While a step is `doing`, the extension attributes activity to it by itself, with
 | files touched (names only) | write/edit tool calls; files in bash commands it can parse |
 | commits | `Step:` trailers (§5.3) |
 | checks run: command family + exit code | `tool_execution_end` for bash commands |
-| tokens in/out | `message_end` usage |
+| tokens in/out; assistant text chars | `message_end` usage and message length |
 | redone count, blocked time | step events |
 
 Activity while no step is `doing` goes to an **unassigned** counter. Unassigned file changes mean the plan isn't current (§9).
 
-The record is kept in memory and written as one `record` line when the step changes status, at each checkpoint, and at session end, never per tool call. It holds counts, file names, commit shas and check results only.
+The record is kept in memory and written as one `record` line (and into the step file) when the step changes status, at each checkpoint, and at session end, never per tool call. It holds counts, file names, commit shas and check results only.
 
 ### 4.3 Task states
 
@@ -110,7 +117,7 @@ The record is kept in memory and written as one `record` line when the step chan
 | open | done | `/selfim-task done`, or the agent's `task_update complete` once all goals are done and no step is unverified (§4.4); in interactive mode the user confirms **(my call)** |
 | open | dropped | `/selfim-task drop` |
 
-When all goals are done, the plan view says so and suggests closing. On done or drop, the summary and bus statistics are computed first, then the task file is deleted.
+When all goals are done, the plan outline says so and suggests closing. On done or drop, the summary and bus statistics are computed first, then the task folder is deleted.
 
 ### 4.4 Gates: who decides what
 
@@ -127,9 +134,9 @@ Every transition is a **gate**: a known moment with known data. The agent decide
 | Gate | LLM decides | Extension checks / derives | Brief at the gate |
 |---|---|---|---|
 | **open** | whether the work needs a task (tool description says when) | id, `head`, activation; warns if an open task has a similar title | — |
-| **plan** (`task_plan`) | goals, steps, order, `done_when` | every step has a checkable `done_when`; step count within `plan_steps_max` (else "group into goals"); rejects once if malformed | — |
-| **left → doing** | which step | one `doing`; starts the step record; git status as baseline | `step_brief`: the step, its `done_when`, and its last failure or block reason if it was redone or blocked before |
-| **doing → done** | that it's done, and the evidence | verifies (§6.4); **unverified: rejected once** with the exact gap, then accepted with `verified: false` | next step and its `done_when` (one line) |
+| **plan** (`task_plan`) | purpose, goals, steps, order, `done_when`, `needs` | every step has a checkable `done_when`; `needs` point to existing steps without cycles; step count within `plan_steps_max` (else "group into goals"); rejects once if malformed | — |
+| **left → doing** | which step | one `doing`; the steps it `needs` are done (else rejected once); starts the step record; git status as baseline | `step_brief`: the step, its `done_when`, the `result` lines of the steps it needs, its own notes (last failure, block reason) |
+| **doing → done** | that it's done, the evidence, and the `result` line | verifies (§6.4); **unverified: rejected once** with the exact gap, then accepted with `verified: false`; a missing `result` is rejected once | next step and its `done_when` (one line) |
 | **doing → blocked** | why, and `kind` ∈ {needs_user, external, unknown} | `needs_user`: user notified (interactive) or question noted (headless) | — |
 | **plan change** (`task_update`) | what changes, and why | sets `by`; a `done` step can't be dropped; weakening a `done_when` after a failed check is flagged and shown to the user | — |
 | **steer** | whether and how the plan changes | trigger, attribution, outcome | steer line |
@@ -147,24 +154,53 @@ Every transition is a **gate**: a known moment with known data. The agent decide
 
 ## 5. Storage
 
-### 5.1 Where
+### 5.1 Where and layout
 
-`.pi-tasks/<task-id>.jsonl` in the **working directory** (the worktree root). The user: "it's best in the working directory". Added to `.git/info/exclude`, so it never shows in `git status`, diffs or PRs. Each worktree has its own tasks. The user: "task is short lived and the goal is to complete it within max several sessions".
+One folder per task in the **working directory** (the worktree root). The user: "it's best in the working directory". `.pi-tasks/` is added to `.git/info/exclude`, so it never shows in `git status`, diffs or PRs. Each worktree has its own tasks. The user: "task is short lived and the goal is to complete it within max several sessions".
 
-### 5.2 What: events only
+```
+.pi-tasks/T-142/
+  log.jsonl        # append-only events: the source of truth and audit
+  task.json        # view: header, purpose, task decisions, goals, step order, focus, status
+  steps/S1.json    # view: one self-contained step
+  steps/S3.json
+  report.json      # headless only
+  restart          # headless restart marker
+```
 
-The file is an append-only event log; current state is the replay. Git holds the work itself; nothing git knows is stored twice. The user: "with support for git and local jsonl so it can track both commited and uncommited tasks to minimize data it need to store and collect".
+A step file:
 
 ```json
-{"t":"task","id":"T-142","title":"Add PDB to api chart","head":"9e01b7","ts":1765360800000,"sid":"s_7f3a91","v":1}
+{
+  "id": "S3", "goal": "G1", "title": "helm lint + template clean",
+  "done_when": "check:helm.lint", "needs": ["S1", "S2"],
+  "status": "doing", "verified": null, "evidence": null, "result": null,
+  "notes": [{"kind": "failure", "text": "lint: missing selector labels"}],
+  "record": {"sessions": 1, "turns": 4, "tools": 6, "fail": {"syntax": 1},
+             "files": ["templates/pdb.yaml"], "commits": [], "checks": [{"f": "helm.lint", "exit": 1}],
+             "tok_in": 18200, "tok_out": 1400, "text_chars": 900},
+  "seq": 41
+}
+```
+
+- **The log is the truth:** append-only, safe against crashes. `task.json` and the step files are views, replaced atomically (write, then rename) after each change and stamped with the last applied `seq`. Missing or behind views are rebuilt from the log.
+- **One owner:** changes go through the tools and commands only; hand edits to views are overwritten at the next rebuild.
+- **Sending a step = rendering its file** through a template: the step brief, the collapsed line, a report row, or (headless) the file itself for a mediator or another worker. Parallel workers each owning one step file are out of scope now, but the layout doesn't block it.
+
+### 5.2 What: events
+
+Git holds the work itself; nothing git knows is stored twice. The user: "with support for git and local jsonl so it can track both commited and uncommited tasks to minimize data it need to store and collect".
+
+```json
+{"t":"task","id":"T-142","title":"Add PDB to api chart","purpose":"keep api available during node drains","head":"9e01b7","ts":1765360800000,"sid":"s_7f3a91","v":1}
 {"t":"resume","from":"startup","ts":1765360800100,"sid":"s_7f3a91","v":1}
-{"t":"plan","goals":[{"id":"G1","title":"PDB renders and lints","steps":[{"id":"S1","title":"add templates/pdb.yaml","done_when":"commit"},{"id":"S3","title":"helm lint + template clean","done_when":"check:helm.lint"}]}],"by":"agent","ts":1765360801000,"sid":"s_7f3a91","v":1}
+{"t":"plan","goals":[{"id":"G1","title":"PDB renders and lints","steps":[{"id":"S1","title":"add templates/pdb.yaml","done_when":"commit"},{"id":"S3","title":"helm lint + template clean","done_when":"check:helm.lint","needs":["S1","S2"]}]}],"by":"agent","ts":1765360801000,"sid":"s_7f3a91","v":1}
 {"t":"step","step":"S1","status":"doing","ts":1765360802000,"sid":"s_7f3a91","v":1}
-{"t":"step","step":"S1","status":"done","evidence":{"commit":"3f2a1c"},"verified":true,"ts":1765361400000,"sid":"s_7f3a91","v":1}
+{"t":"step","step":"S1","status":"done","evidence":{"commit":"3f2a1c"},"verified":true,"result":"PDB at templates/pdb.yaml; minAvailable from values.pdb.minAvailable","ts":1765361400000,"sid":"s_7f3a91","v":1}
 {"t":"record","step":"S1","turns":9,"tools":14,"fail":{"syntax":1},"files":["templates/pdb.yaml"],"commits":["3f2a1c"],"checks":[{"f":"helm.template","exit":0}],"tok_in":41200,"tok_out":3900,"ts":1765361400001,"sid":"s_7f3a91","v":1}
 {"t":"steer","outcome":"plan_changed","ts":1765361500000,"sid":"s_7f3a91","v":1}
 {"t":"update","op":"park","step":"S5","by":"user","reason":"HPA later, PDB first","ts":1765361501000,"sid":"s_7f3a91","v":1}
-{"t":"note","kind":"decision","q":"where do chart defaults live","choice":"values.yaml","ts":1765361600000,"sid":"s_7f3a91","v":1}
+{"t":"note","kind":"decision","scope":"task","q":"where do chart defaults live","choice":"values.yaml","ts":1765361600000,"sid":"s_7f3a91","v":1}
 {"t":"checkpoint","reason":"early_restart","ctx_pct":0.71,"head":"3f2a1c","dirty":["values.yaml"],"next":"S3","unassigned":{"files":0},"ts":1765362000000,"sid":"s_7f3a91","v":1}
 {"t":"resume","from":"checkpoint","ts":1765362005000,"sid":"s_8b20e4","v":1}
 {"t":"done","by":"user","ts":1765363000000,"sid":"s_8b20e4","v":1}
@@ -174,14 +210,14 @@ Every line carries `ts`, `sid` and `v`:
 
 | Event `t` | Fields |
 |---|---|
-| `task` | `id`, `title`, `head`, `ticket?` (only when `id` was generated) |
-| `plan` | `goals[]` with their steps (`id`, `title`, `done_when`), `by` |
+| `task` | `id`, `title`, `purpose`, `head`, `ticket?` (only when `id` was generated) |
+| `plan` | `purpose?`, `goals[]` with their steps (`id`, `title`, `done_when`, `needs?`), `by` |
 | `update` | `op` (§6.2), target ids, new values, `by` ∈ {user, agent} (set by the extension, §6.3), `reason?` |
-| `step` | `step`, `status`, `evidence?` (`commit`, `files` or `check`), `verified?`, `reason?` and `kind?` (blocked) |
+| `step` | `step`, `status`, `evidence?` (`commit`, `files` or `check`), `verified?`, `result?` (done), `reason?` and `kind?` (blocked) |
 | `gate` | `gate`, `step?`, `result` ∈ {rejected, overridden, flagged}, `why` (short) |
 | `record` | `step` (or `unassigned`), the counts and lists of §4.2 since the previous `record` line for that step |
 | `steer` | `outcome` ∈ {plan_changed, question_noted, none} |
-| `note` | `kind` ∈ {decision, blocker, question, failure}, short fields |
+| `note` | `kind` ∈ {decision, blocker, question, failure}, `scope` ∈ {task, step} (decisions; chosen by the agent), `step?`, short fields |
 | `checkpoint` | `reason` ∈ {step_boundary, early_restart, threshold_cancelled, user_resume}, `ctx_pct`, `head`, `dirty[]`, `next`, `unassigned` |
 | `resume` | `from` ∈ {checkpoint, command, startup, env} |
 | `done` / `drop` | `by`, `reason?` |
@@ -196,24 +232,30 @@ Field values are short (titles ≤ 120 chars, notes ≤ 300, file lists ≤ 50 n
 
 ## 6. What the agent sees and does
 
-### 6.1 Plan view (small, in context)
+### 6.1 Task frame and plan outline (small, in context)
 
-The standing layer of the agent's context (§6.5): only what it needs to act: the current step, its `done_when`, the next steps, and counts. Full history comes from `task_view` on demand. The view is re-sent only when it changed since the agent last saw it **(my call)**:
+The first two layers of the agent's context (§6.5). Each is re-sent only when it changed since the agent last saw it **(my call)**.
 
 ```
-T-142 · G1 1/2 · 2 of 4 done · ⚠ S2 unverified
-▶ S3 helm lint + template clean (done when: check helm.lint)
-next: S4 README section · parked: S5
+T-142 Add PDB to api chart: keep api available during node drains
+decided: chart defaults live in values.yaml · HPA later, PDB first
+Work only on the current step. Record progress, results, decisions, failures and questions with task_* tools; keep prose to what the next action needs. No recaps.
+
+G1 1/2 · 2 of 4 done · ⚠ S2 unverified
+✔ S1 add templates/pdb.yaml  ✔ S2 minAvailable  ▶ S3 helm lint + template clean  ○ S4 README section  ⏸ S5 HPA
 ```
+
+- **Task frame:** title, purpose, task-scoped decisions (including what steers decided), and the response rule (§6.6). Capped at `task_frame_max_lines`; over the cap, the agent is asked once to merge decisions with `task_update`.
+- **Plan outline:** goal and step titles with status only. It marks the step's boundary: the agent sees that S4 exists, so it doesn't do S4's work inside S3.
 
 ### 6.2 Tools
 
 | Tool | Does | Reply to the agent |
 |---|---|---|
-| `task_plan` | create the task's goals and steps with `done_when` (first plan, or a full re-plan) | one line: counts and the current step |
+| `task_plan` | create the task's purpose, goals and steps with `done_when` and `needs` (first plan, or a full re-plan) | one line: counts and the current step |
 | `task_update` | change the plan, one operation per call: `add_step`, `edit_step`, `reorder`, `drop_step`, `park`, `unpark`, `split`, `merge`, `add_goal`, `edit_goal`, `drop_goal`, `switch_focus`, `complete`; with `reason` | one line: what changed, the current step |
-| `task_step` | set a step's status: `doing`, `done` (with evidence), `blocked` (with reason) | one line: verified or not, the next step |
-| `task_note` | record a decision, blocker, question or failure | `ok` |
+| `task_step` | set a step's status: `doing`, `done` (with evidence and a one-line `result`), `blocked` (with reason and kind) | one line: verified or not, the next step |
+| `task_note` | record a decision (with `scope`: task or step), blocker, question or failure | `ok` |
 | `task_view` | full plan and history, or one step's record (`task_view S1`), on demand | the full view (only when asked) |
 
 The user: "this should be exposed to llm so it can decide how to update each if the user steer away from intended plan which is a common occurence".
@@ -251,21 +293,46 @@ The user: "Ensure we disign so the agent always have just enough information for
 
 The extension shapes what is **sent** to the model before each LLM call (Pi's `context` event: it changes the request, never the stored session). What the agent sees at any time:
 
-| Layer | Content | In context |
-|---|---|---|
-| standing | task line, current step, its `done_when`, next steps, counts (the plan view) | always, ~3 lines |
-| current step | everything since the step became `doing`: tool calls, outputs, failed attempts, notes | in full |
-| done steps | each collapsed to one line from its record: `✔ S1 add templates/pdb.yaml · 3f2a1c · templates/pdb.yaml` | collapsed |
-| user words | user prompts (including steers) and decisions (`task_note decision`) | kept verbatim, short |
-| before the task | messages from before the task started, including other extensions' injected blocks | kept |
-| on demand | full plan and history (`task_view`), a step's record (`task_view S1`), git, files | only when the agent asks |
-| never | other tasks, reports, UI content, raw records | — |
+The user: "So all subtask have task level context + it's subtask context is a good idea ?"
+
+| Layer | Content | Changes | Order |
+|---|---|---|---|
+| **1. task frame** | title, purpose, task-scoped decisions, response rule | rarely (decision or steer) | first, so the prompt cache keeps it |
+| **2. plan outline** | goal and step titles with status | at gates | second |
+| **3. step context** | the step brief (title, `done_when`, `result` lines of the steps it `needs`, its own notes), then everything since the step became `doing`: user prompts, tool calls, outputs, failed attempts | every turn | last |
+| done steps | each collapsed to its one-line `result`: `✔ S1 PDB at templates/pdb.yaml; minAvailable from values.pdb.minAvailable · 3f2a1c` | at their done gate | in place |
+| before the task | messages from before the task started, including other extensions' injected blocks | — | kept |
+| on demand | full plan and history (`task_view`), one step's file (`task_view S1`), git, files | — | only when the agent asks |
+| never | other tasks, step-scoped notes of other steps, reports, UI content, raw records | — | — |
 
 - **When it collapses:** only at the **doing → done** gate, for that step's messages. Between gates the sent messages don't change, so the prompt cache holds; each step costs one cache break, at its end **(my call)**.
-- **Kept inside a collapsed step:** user prompts and decision notes. Assistant text, tool calls and tool outputs are replaced by the one-line summary. Other extensions' messages inside the step (e.g. selfim warnings) collapse with it.
+- **Inside a collapsed step:** everything is replaced by the `result` line: assistant text, tool calls and outputs, other extensions' messages (e.g. selfim warnings), and user prompts. What a user prompt decided survives as a task-scoped decision in layer 1, not as the prompt itself. Step-scoped decisions stay in the step file.
 - **Nothing is lost:** the stored session is untouched. If a later step needs a detail, the agent re-reads the file or asks `task_view S<n>`.
 - **Measured:** re-reads of files from collapsed steps are counted, to see whether collapsing removes something the agent still needs. `collapse_done_steps` turns it off.
 - **Restart at a step boundary first:** when context passes `step_restart_pct` (default 50% **(my call)**) at a **done** gate, the restart happens there: the new session starts clean on the next step. `early_restart_pct` (70%) at any turn boundary stays as the backstop for a single step that grows too large.
+
+### 6.6 Responses are records
+
+The user: "also keep llm responses focused and relevant for the subtasks so each turn have the necessary info and avoid irrelevant explainations unless absolutely necessary".
+
+The user: "align responses to be compatible with records collection so response answer directly to the collection, I want to avoid verbose replies that have no impact on task execution and progression".
+
+**The response is the record.** Everything the agent would otherwise explain in prose has a field in a `task_*` call, so it's written once, in the step file, where it's reused:
+
+| Instead of prose about… | The agent writes | Reused by |
+|---|---|---|
+| progress ("now I'll…", "I've finished…") | `task_step doing` / `done` | plan outline, UI, report |
+| what a step produced | `result` (one line, at done) | collapsed line, briefs of steps that need it, resume, report |
+| why something was chosen | `task_note decision` with `choice` and short `reason`, scoped task or step | task frame or step file |
+| what went wrong | `task_note failure` (short) or `blocked` with `reason` and `kind` | step brief on retry, report |
+| a question for the user | `task_note question` (and, interactively, the question itself, one line) | UI, headless report |
+
+- **The rule is in the task frame** (template `response_rule`; `response_rule_headless` is stricter): work only on the current step; record progress, results, decisions, failures and questions with the `task_*` tools; keep prose to what the next action needs; no recaps, restated plans or narration. Answer the user directly when they ask something.
+- **The user's summary comes from the records, not from the agent:** at the end of each run the extension shows what changed (steps, results, verified or not, decisions, questions) in the UI (template `run_summary`, channel `ui`), so the agent has no reason to write a closing recap.
+- **Tool fields are short and typed** (enums for kinds and scope, length caps on `result`, `reason`, `choice`), so the records stay concise as well.
+- **Prose that isn't recorded doesn't last:** it disappears when its step collapses. Only the records carry forward.
+- **Not truncated or blocked:** the extension never cuts the agent's output, since that would hurt correctness **(my call)**.
+- **Measured:** per step and per `response_rule` version: assistant text chars, `task_*` records written, and **unrecorded prose** (text in runs that wrote no record). These show whether replies actually turn into records, and the wording can be tuned without a release (standard S-1).
 
 ## 7. Reporting to the user (outside the agent's context)
 
@@ -276,10 +343,11 @@ Pi's UI calls (`ctx.ui.setWidget`, `setStatus`, `notify`) and `pi.appendEntry` s
 | widget (above the editor) | goal and step list with status marks, unverified flags | on every plan or step change; cleared when no task is active |
 | footer status | `T-142 · 2/4 · ▶ S3 · ctx 54%` | always while a task is active |
 | notification | step done (verified or not), step blocked, restart, steer recorded as a plan change | on the event |
+| run summary | what the run's records changed: steps, results, decisions, questions (§6.6) | end of each run |
 | session entry (`appendEntry`, not sent to the LLM) | one line per step done or blocked, so the session history shows progress | on the event |
 | `/selfim-task report` | per step: status, evidence, verified, sessions, turns, failures, tokens, files; unassigned activity; time per goal | on request |
 
-**Headless** (`ctx.hasUI` is false): no UI. The same report is written to `.pi-tasks/<id>.report.json` at each checkpoint and at done, and published on the bus, for whatever started Pi (the mediator) to pick up **(my call)**.
+**Headless** (`ctx.hasUI` is false): no UI. The same report is written to `.pi-tasks/<id>/report.json` at each checkpoint and at done, and published on the bus, for whatever started Pi (the mediator) to pick up **(my call)**.
 
 ## 8. Injections, UI text and settings (configurable without a release)
 
@@ -287,17 +355,20 @@ Follows [standard S-1](../../pi-extension-standards.md#s-1--agent-facing-text-an
 
 | Template | Fires | Placeholders | Default channel |
 |---|---|---|---|
-| `plan_view` | first run with an active task, then only when changed | `task_id`, `goal`, `goal_n`, `goals_total`, `done_n`, `steps_total`, `current_step`, `done_when`, `next_steps`, `parked`, `unverified` | `message` |
+| `task_frame` | first run with an active task, then only when changed | `task_id`, `title`, `purpose`, `decisions`, `response_rule` | `message` |
+| `response_rule`, `response_rule_headless` | rendered into the task frame | — | (inside `task_frame`) |
+| `plan_outline` | first run with an active task, then only when changed | `goal_n`, `goals_total`, `done_n`, `steps_total`, `steps` (titles with status marks), `unverified` | `message` |
 | `tool_reply` | each `task_*` tool result | `what`, `current_step`, `verified`, `next_step` | tool result |
 | `steer` | user prompt while a task is active (not the starting prompt) | `task_id`, `current_step` | `prompt_suffix` |
 | `steer_headless` | same, in headless runs | `task_id`, `current_step` | `prompt_suffix` |
-| `resume` | first run of a session started by a restart or `/selfim-task resume` | `task_id`, `goal`, `steps`, `next_step`, `done_when`, `git_log`, `uncommitted`, `decisions`, `last_failure` | `message` |
-| `step_brief` | left → doing gate | `step`, `title`, `done_when`, `last_failure`, `block_reason` | tool result |
-| `step_collapsed` | one line per done step in the sent context | `step`, `title`, `commits`, `files`, `verified` | replaces the step's messages |
+| `resume` | first run of a session started by a restart or `/selfim-task resume`, followed by the task frame, plan outline and step brief | `task_id`, `git_log`, `uncommitted`, `git_note` (HEAD moved, files changed outside the task) | `message` |
+| `step_brief` | left → doing gate, and after a resume | `step`, `title`, `done_when`, `needs_results`, `notes`, `last_failure`, `block_reason` | tool result |
+| `step_collapsed` | one line per done step in the sent context | `step`, `result`, `commits`, `verified` | replaces the step's messages |
 | `gate_reject` | a gate rejects once | `gate`, `step`, `why` | tool result |
 | `plan_current_ask` | before a restart, when unassigned file changes exist | `task_id`, `current_step`, `unassigned_files` | `message` |
 | `all_goals_done` | every goal derived done | `task_id` | `message` |
 | `abandoned` | session start with a task untouched for `abandoned_days` | `task_id`, `title`, `days` | `ui` |
+| `run_summary` | end of each run: what the records changed | `steps`, `results`, `verified`, `decisions`, `questions` | `ui` |
 | `ui_widget`, `ui_status`, `ui_notify`, `report` | §7 | the step and task fields above, plus record counts | `ui` |
 
 | Setting | Default |
@@ -305,11 +376,11 @@ Follows [standard S-1](../../pi-extension-standards.md#s-1--agent-facing-text-an
 | `step_restart_pct` | 50 (at a done gate) |
 | `early_restart_pct` | 70 (at any turn boundary) |
 | `collapse_done_steps` | on |
+| `task_frame_max_lines` | 10 |
 | `plan_steps_max` | 12 per goal |
 | `abandoned_days` | 7 |
 | `resume_git_log_max` | 20 commits |
 | `resume_decisions_max` | 5 |
-| `plan_view_next_max` | 3 steps |
 
 Every injection's record carries `{template, version, hash, channel, chars}`.
 
@@ -353,14 +424,14 @@ sequenceDiagram
 | **Pi auto-compaction, overflow** | **not cancelled**: cancelling an overflow compaction drops the failed turn's work with no retry. Pi compacts as a safety net; the next `turn_end` then restarts | `early_restart` |
 | **`/selfim-task resume`** by the user | new session with the resume block | `user_resume` |
 | **manual `/compact`** | untouched; Pi compacts as usual. The user: "I think we can leave /compact as is" | none |
-| **quit without restart** | no checkpoint needed: open step records are written at session end, and the next resume rebuilds from the task file and live git | none |
+| **quit without restart** | no checkpoint needed: open step records are written at session end, and the next resume rebuilds from the task folder and live git | none |
 
 **Headless contract (my call):**
 
 | Mode | Restart |
 |---|---|
 | RPC | in-process, the same command route as interactive |
-| print / JSON | the extension writes the checkpoint, the report file and a marker `.pi-tasks/<id>.restart`, and lets Pi exit normally (it can't set an exit code there). Whatever started Pi checks for the marker and runs Pi again with the same task id (`SELFIM_TASK` env var or flag), then the marker is removed |
+| print / JSON | the extension writes the checkpoint, the report file and a marker `.pi-tasks/<id>/restart`, and lets Pi exit normally (it can't set an exit code there). Whatever started Pi checks for the marker and runs Pi again with the same task id (`SELFIM_TASK` env var or flag), then the marker is removed |
 
 **With the selfim extension installed:** while a task is active, this extension owns context limits. It announces `context_owner: task` on the event bus at session start and when a task becomes active; selfim's `context` module backs off for that session **(my call)**.
 
@@ -384,13 +455,13 @@ If the automatic resume can't tell which task to continue (several open, or none
 | Stage | Stored or derived | What happens |
 |---|---|---|
 | open | stored (`task` event) | created from a ticket id, `/selfim-task new`, or the agent's first `task_plan` (the tool description says when to). No question is asked in every session **(my call)** |
-| active | derived (`resume` with a live session) | plan view, steers, step recording, UI and restarts run |
+| active | derived (`resume` with a live session) | context layers, steers, step recording, UI and restarts run |
 | abandoned | derived (last event older than `abandoned_days`) | flagged to the user at the next session start in that worktree, to resume or drop |
-| done / dropped | stored | report and bus statistics computed, optional summary offered for the last commit message or PR description, then the task file, report file and marker are deleted |
+| done / dropped | stored | report and bus statistics computed, optional summary offered for the last commit message or PR description, then the task folder (log, views, report, marker) is deleted |
 
 ## 12. Events on the bus (for selfim or anything else)
 
-Discrete facts only: `task_started`, `plan_changed {op, by}`, `step_status {from, to, verified, evidence_kind}`, `steer {outcome}`, `gate {gate, result}`, `collapsed {step, msgs, chars_saved}`, `checkpoint {reason, ctx_pct}`, `restarted`, `resumed {from, steps_redone}`, `task_done {goals, steps, steps_verified, replans, user_steers, sessions, unassigned_files, per_step: [{turns, tools, fail, tok_in, tok_out, redone}]}`, `task_dropped`. selfim can measure resume quality (steps redone after a resume, time to first progress) and step cost from these.
+Discrete facts only: `task_started`, `plan_changed {op, by}`, `step_status {from, to, verified, evidence_kind}`, `steer {outcome}`, `gate {gate, result}`, `collapsed {step, msgs, chars_saved}`, `checkpoint {reason, ctx_pct}`, `restarted`, `resumed {from, steps_redone}`, `task_done {goals, steps, steps_verified, replans, user_steers, sessions, unassigned_files, per_step: [{turns, tools, fail, tok_in, tok_out, text_chars, redone}]}`, `task_dropped`. selfim can measure resume quality (steps redone after a resume, time to first progress) and step cost from these.
 
 ## 13. Robustness
 
@@ -421,7 +492,7 @@ Syncing tasks to a ticketing system, team-visible tasks, the selfim extension's 
 3. Git trailers `Task:` / `Step:`, appended by a `tool_call` hook when missing; no `.git/hooks`.
 4. Plan view small and re-sent only when changed; full view through `task_view`.
 5. Steer line on every user prompt during an active task (no detector); `by` set by the extension; headless records the question as a note; enforcement only as a fallback.
-6. `done_when` per step replaces task-level acceptance; done verified against the step's recorded data, otherwise flagged unverified.
+6. `done_when` per step replaces task-level acceptance; done verified against the step's recorded data, otherwise flagged unverified; a one-line `result` required at done.
 7. Step activity attributed by the extension to the `doing` step; one `doing` at a time; unassigned activity counted and used as the "plan not current" signal.
 8. Step records written on status change, checkpoint and session end, never per tool call.
 9. Early restart at 70% context, at a turn boundary (setting `early_restart_pct`).
@@ -435,5 +506,9 @@ Syncing tasks to a ticketing system, team-visible tasks, the selfim extension's 
 17. User reporting only through Pi's UI and session entries, never through the agent's context.
 18. Template and setting paths `~/.pi/selfim-task/` and `.pi/selfim-task/`; template ids, placeholders and default channels in §8.
 19. Gates: reject once, then flag; no LLM inside the extension; brief at the gate; weakening a `done_when` after a failed check is flagged.
-20. Context at step level: done steps collapsed in the sent context at their done gate (stored session untouched); user words and decisions kept verbatim.
+20. Context at step level: done steps collapsed in the sent context at their done gate (stored session untouched).
 21. Restart preferred at a step boundary over 50% context; 70% at any turn boundary as the backstop.
+22. One folder per task: the log is the truth, `task.json` and step files are atomically written views rebuilt from it.
+23. Three context layers (task frame, plan outline, step context); decisions scoped task or step by the agent; task frame capped at 10 lines.
+24. Collapsed steps keep only their `result` line; user prompts survive as task-scoped decisions, not verbatim.
+25. The response is the record: progress, results, decisions, failures and questions go through `task_*` fields; the user's run summary is rendered from records; output never truncated; unrecorded prose measured per rule version.
