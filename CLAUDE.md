@@ -1,6 +1,6 @@
 # supermem
 
-This repo holds two separate projects:
+This repo holds three separate projects:
 
 | Path | Project | Docs |
 |---|---|---|
