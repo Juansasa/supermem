@@ -138,13 +138,13 @@ flowchart LR
     TOAGENT["to the agent (small)<br/>task frame · plan outline · step brief<br/>one-line replies · steer line · activation<br/>done steps collapsed to one line"]
     TOUSER["to the user (not in context)<br/>widget · footer · notify<br/>session entries · report"]
     CMT["git commit trailers<br/>Task: · Step:"]
-    BUSOUT(["pi.events<br/>task_started · plan_changed · step_status<br/>steer · checkpoint · restarted · activated<br/>task_done (per-step stats) · context_owner"])
+    BUSOUT(["pi.events<br/>task_started · plan_changed · step_status<br/>steer · checkpoint · restarted · activated<br/>task_concluded (per-step stats) · context_owner"])
   end
 
   subgraph CONS["Consumers"]
     STARTER["whatever started Pi<br/>(headless: report, marker)"]
     SELFIM["selfim extension<br/>(optional: records discrete facts)"]
-    SUMMARY["last commit message / PR<br/>(optional summary at done)"]
+    SUMMARY["last commit message / PR<br/>(optional summary at conclusion)"]
   end
 
   START --> REPLAY
@@ -164,14 +164,14 @@ flowchart LR
   BUILD --> RF --> STARTER
   LLMIN --> CMT
   CHECK --> BUSOUT --> SELFIM
-  J -. "at done" .-> SUMMARY
+  J -. "at conclusion" .-> SUMMARY
 ```
 
 | Data | Direction | Content | Kept |
 |---|---|---|---|
-| task JSONL | out, then replayed in | plan, step status with evidence and `verified`, step records (counts, file names, commits, check results), steers, plan changes with `by`/`reason`, notes, checkpoints, activations | until the task is done or dropped, then deleted after the report and bus statistics |
+| task JSONL | out, then replayed in | plan, step status with evidence and `verified`, step records (counts, file names, commits, check results), steers, plan changes with `by`/`reason`, notes, checkpoints, activations | until the task is finalized (concluded or dropped, then untouched or superseded), then deleted after the report and bus statistics |
 | step records in memory | internal | activity since the last `record` line | flushed on status change, checkpoint, session end |
-| report file, restart marker | out (headless) | per-step report; task id to resume | deleted at done/drop; marker removed when the starter restarts Pi |
+| report file, restart marker | out (headless) | per-step report; task id to resume | deleted at finalization; marker removed when the starter restarts Pi |
 | git state | in | HEAD, dirty files, diffs, log, trailers | never copied beyond file names and shas |
 | commit trailers | out (into git) | `Task:`, `Step:` | in git history |
 | to the agent | out | task frame, plan outline, one-line replies, step brief, steer line, activation; done steps collapsed in the sent request | in Pi's session context; kept to the current step's working set |

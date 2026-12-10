@@ -79,7 +79,7 @@ A **task** has one or more **goals**; a goal has **steps** (subtasks). The LLM p
 
 | Element | Set by events | Derived |
 |---|---|---|
-| task | `id`, `title`, `purpose` (one line: why), `head` (git commit at start), `ticket?`, `status` ∈ {open, done, dropped}, task-scoped decisions | `active` (bound to a live session), `abandoned` (last event older than `abandoned_days`), progress counts |
+| task | `id`, `title`, `purpose` (one line: why), `head` (git commit at start), `ticket?`, `status` ∈ {open, dropped}, task-scoped decisions | `concluded` (every step closed), `active` (bound to a live session), `abandoned` (last event older than `abandoned_days`), progress counts |
 | goal | `id` (`G1`…), `title`, dropped or not | `done`: every step of the goal is `done` or `dropped` (a `parked` step keeps it open) |
 | step | `id` (`S1`…), `goal`, `title`, `done_when`, `needs` (step ids), `order`, `status`, `evidence`, `result`, step-scoped notes | `current`, `verified`, its record (§4.2) |
 
@@ -105,7 +105,7 @@ A **task** has one or more **goals**; a goal has **steps** (subtasks). The LLM p
 
 **Closed** = `done` or `dropped`. While the task is open, a done step can be reopened (redone); a dropped step can't (add a new step instead). Once the task closes, every step is final.
 
-**Cascades:** dropping a goal drops its open steps (`reason: goal_dropped`); dropping the task drops every step that isn't closed (`reason: task_dropped`). Completing needs no cascade: the complete gate only passes when every step is already closed. Each is an explicit `step` event, so reports and statistics always end with every step done or dropped.
+**Cascades:** dropping a goal drops its open steps (`reason: goal_dropped`); dropping the task drops every step that isn't closed (`reason: task_dropped`). Each is an explicit `step` event, so reports and statistics always end with every step done or dropped.
 
 **Stuck** (derived, not a state): the task is open and every remaining step is `blocked`. In headless mode the run ends with the task open; the report and the bus list the blocks, and whatever started Pi decides.
 
@@ -136,10 +136,16 @@ The record is kept in memory and written as one `record` line (and into the step
 | From | To | By |
 |---|---|---|
 | — | open | a ticket id passed in, `/selfim-task new`, or the agent's first `task_plan` |
-| open | done | the agent's `task_update complete`, once all goals are done and no step is unverified (§4.4) |
-| open | dropped | the agent's `task_update drop` with a reason |
+| open | **concluded** (derived) | every step is closed: done or dropped. No call needed |
+| concluded | open | the agent adds a step (`add_step`, `add_goal`, a re-plan), usually after the user asks for more |
+| open, concluded | dropped | the agent's `task_update drop` with a reason |
+| concluded, dropped | finalized | the folder is deleted (§11) |
 
-**Closing is the agent's decision.** The user: "selfim-task done or drop shouldnt be a command this is something llm have to decide or prompt user to decide". There is no close command and no confirmation dialog: the agent closes the task itself, or asks the user in the conversation first when the decision isn't clear from the work (the tool description says so). When all goals are done, the plan outline says so. On done or drop, the summary and bus statistics are computed first, then the task folder is deleted.
+**A task concludes by itself when all its steps are done.** The user: "the extension can conclude when all it's subtasks are done, if user want to continues it will start new subtasks until no more is needed from the supervision". There is no `complete` call: the task follows its steps. Unverified steps don't hold it open; they're listed in the run summary and the report.
+
+**Dropping is the agent's decision.** The user: "selfim-task done or drop shouldnt be a command this is something llm have to decide or prompt user to decide". There is no close command and no confirmation dialog: the agent drops the task itself, or asks the user in the conversation first when that isn't clear from the work (the tool description says so).
+
+**After conclusion:** the task stays active in the session. A follow-up prompt gets the steer line as usual: the agent adds steps to this task when the request continues it, or opens a new task when it's unrelated. In later sessions a concluded task isn't activated automatically; `/selfim-task resume <id>` reopens it. On done or drop, the summary and bus statistics are computed first, then the task folder is deleted.
 
 ### 4.4 Gates: who decides what
 
@@ -164,7 +170,7 @@ Every transition is a **gate**: a known moment with known data. The agent decide
 | **steer** | whether and how the plan changes | trigger, attribution, outcome | steer line |
 | **restart** | only updates the plan when asked | thresholds, timing, checkpoint, new session | `plan_current_ask` only with unassigned file changes |
 | **activate** (§4.5) | continues from the current step, or plans if there is no plan | renders whatever exists; checks it against git: HEAD moved, or a done step's files changed outside the task, gets a one-line note | `activation` |
-| **complete** | closes the task, or asks the user first | all goals done **and** no unverified steps, else rejected once with what's open (e.g. "unpark or drop S5 first", "S2 unverified"); open steps never remain at close | — |
+| **conclude** (derived) | nothing: it follows from the last step closing | all steps closed → concluded; unverified steps listed | `concluded` line: what's done, what's unverified |
 | **drop** | drops the task with a reason, or asks the user first | the reason is required; open steps are dropped by cascade; takes another task's id for an abandoned task | — |
 
 **Rules for every gate:**
@@ -242,7 +248,6 @@ Git holds the work itself; nothing git knows is stored twice. The user: "with su
 {"t":"note","kind":"decision","scope":"task","q":"where do chart defaults live","choice":"values.yaml","ts":1765361600000,"sid":"s_7f3a91","v":1}
 {"t":"checkpoint","reason":"early_restart","ctx_pct":0.71,"head":"3f2a1c","dirty":["values.yaml"],"next":"S3","unassigned":{"files":0},"ts":1765362000000,"sid":"s_7f3a91","v":1}
 {"t":"activate","from":"checkpoint","ts":1765362005000,"sid":"s_8b20e4","v":1}
-{"t":"done","by":"agent","ts":1765363000000,"sid":"s_8b20e4","v":1}
 ```
 
 Every line carries `ts`, `sid` and `v`:
@@ -259,7 +264,7 @@ Every line carries `ts`, `sid` and `v`:
 | `note` | `kind` ∈ {decision, blocker, question, failure}, `scope` ∈ {task, step} (decisions; chosen by the agent), `step?`, short fields |
 | `checkpoint` | `reason` ∈ {step_boundary, early_restart, threshold_cancelled, user_resume}, `ctx_pct`, `head`, `dirty[]`, `next`, `unassigned` |
 | `activate` | `from` ∈ {new, startup, checkpoint, command, env} |
-| `done` / `drop` | `by`, `reason?` |
+| `drop` | `by`, `reason` |
 
 Field values are short (titles ≤ 120 chars, notes ≤ 300, file lists ≤ 50 names) **(my call)**.
 
@@ -292,7 +297,7 @@ G1 1/2 · 2 of 4 done · ⚠ S2 unverified
 | Tool | Does | Reply to the agent |
 |---|---|---|
 | `task_plan` | create the task's purpose, goals and steps with `done_when` and `needs` (first plan, or a full re-plan) | one line: counts and the current step |
-| `task_update` | change the plan, one operation per call: `add_step`, `edit_step`, `reorder`, `drop_step`, `park`, `unpark`, `split`, `merge`, `add_goal`, `edit_goal`, `drop_goal`, `switch_focus`, `complete`, `drop` (the task); with `reason` | one line: what changed, the current step |
+| `task_update` | change the plan, one operation per call: `add_step`, `edit_step`, `reorder`, `drop_step`, `park`, `unpark`, `split`, `merge`, `add_goal`, `edit_goal`, `drop_goal`, `switch_focus`, `drop` (the task); with `reason` | one line: what changed, the current step |
 | `task_step` | set a step's status: `doing`, `done` (with evidence and a one-line `result`), `blocked` (with reason and kind) | one line: verified or not, the next step |
 | `task_note` | record a decision (with `scope`: task or step), blocker, question or failure | `ok` |
 | `task_view` | full plan and history, or one step's record (`task_view S1`), on demand | the full view (only when asked) |
@@ -386,7 +391,7 @@ Pi's UI calls (`ctx.ui.setWidget`, `setStatus`, `notify`) and `pi.appendEntry` s
 | session entry (`appendEntry`, not sent to the LLM) | one line per step done or blocked, so the session history shows progress | on the event |
 | `/selfim-task report` | per step: status, evidence, verified, sessions, turns, failures, tokens, files; unassigned activity; time per goal | on request |
 
-**Headless** (`ctx.hasUI` is false): no UI. The same report is written to `.pi-tasks/<id>/report.json` at each checkpoint and at done, and published on the bus, for whatever started Pi (the mediator) to pick up **(my call)**.
+**Headless** (`ctx.hasUI` is false): no UI. The same report is written to `.pi-tasks/<id>/report.json` at each checkpoint and at conclusion, and published on the bus, for whatever started Pi (the mediator) to pick up **(my call)**.
 
 ## 8. Injections, UI text and settings (configurable without a release)
 
@@ -405,7 +410,7 @@ Follows [standard S-1](../../pi-extension-standards.md#s-1--agent-facing-text-an
 | `step_collapsed` | one line per done step in the sent context | `step`, `result`, `commits`, `verified` | replaces the step's messages |
 | `gate_reject` | a gate rejects once | `gate`, `step`, `why` | tool result |
 | `plan_current_ask` | before a restart, when unassigned file changes exist | `task_id`, `current_step`, `unassigned_files` | `message` |
-| `all_goals_done` | every goal derived done | `task_id` | `message` |
+| `concluded` | the task concludes (last step closed) | `task_id`, `done_n`, `unverified` | `message` (one line) |
 | `abandoned` | activation, when another open task is untouched for `abandoned_days` | `task_id`, `title`, `days` | `message` (one line: the agent asks the user whether to continue or drop it) |
 | `run_summary` | end of each run: what the records changed | `steps`, `results`, `verified`, `decisions`, `questions` | `ui` |
 | `ui_widget`, `ui_status`, `ui_notify`, `report` | §7 | the step and task fields above, plus record counts | `ui` |
@@ -495,11 +500,13 @@ If activation can't tell which task to continue (several open, or none linked to
 | open | stored (`task` event) | created from a ticket id, `/selfim-task new`, or the agent's first `task_plan` (the tool description says when to). No question is asked in every session **(my call)** |
 | active | derived (`activate` with a live session) | context layers, steers, step recording, UI and restarts run |
 | abandoned | derived (last event older than `abandoned_days`) | one line to the agent at the next activation in that worktree; the agent asks the user whether to continue or drop it |
-| done / dropped | stored, by the agent | on drop, open steps dropped by cascade; report and bus statistics computed, optional summary offered for the last commit message or PR description, then the task folder (log, views, report, marker) is deleted |
+| concluded | derived (every step closed) | bus `task_concluded` with statistics; run summary; optional summary offered for the last commit message or PR description. Reopens when steps are added |
+| dropped | stored, by the agent | open steps dropped by cascade; bus `task_dropped` |
+| finalized | — | a concluded or dropped task untouched for `abandoned_days`, or a concluded task when a new task opens in the worktree **(my call)**: final report written (headless), then the task folder (log, views, report, marker) is deleted |
 
 ## 12. Events on the bus (for selfim or anything else)
 
-Discrete facts only: `task_started`, `plan_changed {op, by}`, `step_status {from, to, verified, evidence_kind}`, `steer {outcome}`, `gate {gate, result}`, `collapsed {step, msgs, chars_saved}`, `checkpoint {reason, ctx_pct}`, `restarted`, `activated {from, steps_redone}`, `task_done {goals, steps, steps_verified, replans, user_steers, sessions, unassigned_files, per_step: [{turns, tools, fail, tok_in, tok_out, text_chars, redone}]}`, `task_dropped {reason, steps_dropped}`, `task_stuck {blocked_steps}`. selfim can measure activation quality (steps redone after a restart, time to first progress) and step cost from these.
+Discrete facts only: `task_started`, `plan_changed {op, by}`, `step_status {from, to, verified, evidence_kind}`, `steer {outcome}`, `gate {gate, result}`, `collapsed {step, msgs, chars_saved}`, `checkpoint {reason, ctx_pct}`, `restarted`, `activated {from, steps_redone}`, `task_concluded {goals, steps, steps_verified, replans, user_steers, sessions, unassigned_files, per_step: [{turns, tools, fail, tok_in, tok_out, text_chars, redone}]}`, `task_dropped {reason, steps_dropped}`, `task_stuck {blocked_steps}`. selfim can measure activation quality (steps redone after a restart, time to first progress) and step cost from these.
 
 ## 13. Robustness
 
@@ -538,7 +545,7 @@ Syncing tasks to a ticketing system, team-visible tasks, the selfim extension's 
 9. Early restart at 70% context, at a turn boundary (setting `early_restart_pct`).
 10. Abandoned after 7 days (setting `abandoned_days`), derived, never stored.
 11. A task starts from a ticket, `/selfim-task new`, or the agent's `task_plan`; no per-session question.
-12. Closing is the agent's: `complete` once all goals are done and nothing is unverified, `drop` with a reason; it asks the user in the conversation when unsure; no close command or dialog.
+12. A task concludes by itself when every step is closed and reopens when steps are added; dropping is the agent's (with a reason, asking the user when unsure); no close command or dialog; concluded tasks finalized after `abandoned_days` or when a new task opens.
 13. Restart only between runs, at a turn boundary, via the command route; automatic in interactive mode.
 14. Overflow compactions are not cancelled (safety net).
 15. Headless contract: RPC in-process; print/JSON via a restart marker and a report file.
